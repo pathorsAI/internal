@@ -170,6 +170,16 @@ const ALLOWED_ORIGINS = new Set(
     "https://codex.openai.com",
     "https://claude.ai",
     "https://claude.com",
+    // 其他常見的 agentic client（瀏覽器版或 webview 會帶 Origin 的那些）。
+    // 桌面 / CLI 版（Cursor、Codex CLI、Claude Code、Gemini CLI、Grok Bot）是 server 端
+    // 直接連，不帶 Origin，本來就不受這份清單影響。
+    "https://cursor.com",
+    "https://www.cursor.com",
+    "https://vscode.dev",
+    "https://insiders.vscode.dev",
+    "https://perplexity.ai",
+    "https://www.perplexity.ai",
+    "https://grok.com",
     ...(process.env.NODE_ENV === "production" ? [] : ["http://127.0.0.1:3000"]),
   ].map((u) => {
     try {
@@ -180,9 +190,25 @@ const ALLOWED_ORIGINS = new Set(
   }),
 );
 
+/**
+ * 本機 loopback（任何 port）：MCP Inspector 這類在使用者自己電腦上跑的瀏覽器工具。
+ * /mcp 只吃 Bearer token、不吃 cookie，放行 loopback 不會變成 CSRF；DNS rebinding
+ * 要防的是「外部網域假裝成本機」，而 Origin 是瀏覽器寫的，外部網頁偽造不出 localhost。
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  return url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+}
+
 export function isAllowedOrigin(origin: string | null): boolean {
   if (!origin) return true; // non-browser client
-  return ALLOWED_ORIGINS.has(origin);
+  return ALLOWED_ORIGINS.has(origin) || isLoopbackOrigin(origin);
 }
 
 export function corsHeaders(req: Request): Record<string, string> {
