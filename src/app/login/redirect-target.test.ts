@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   authPageHref,
+  postSignInTarget,
   resolveRedirectTarget,
   sanitizeRedirect,
   survivesExtraDecode,
@@ -101,5 +102,26 @@ describe("survivesExtraDecode", () => {
 
   test("leaves URLs without percent-escapes untouched", () => {
     expect(survivesExtraDecode("/dashboard")).toBe("/dashboard");
+  });
+});
+
+describe("postSignInTarget", () => {
+  test("follows the server's { redirect, url } (MCP code already issued)", () => {
+    expect(
+      postSignInTarget({ redirect: true, url: "https://claude.ai/api/mcp/auth_callback?code=c" }, "/dashboard"),
+    ).toBe("https://claude.ai/api/mcp/auth_callback?code=c");
+    expect(postSignInTarget({ redirect: true, url: "cursor://x/cb?code=c" }, "/dashboard")).toBe(
+      "cursor://x/cb?code=c",
+    );
+  });
+
+  test("falls back to redirectTo for a normal sign-in response", () => {
+    expect(postSignInTarget({ redirect: false, token: "t", user: {} }, "/dashboard")).toBe("/dashboard");
+    expect(postSignInTarget(null, "/x")).toBe("/x");
+    expect(postSignInTarget({ redirect: true, url: "" }, "/x")).toBe("/x");
+  });
+
+  test("never navigates to a script URL", () => {
+    expect(postSignInTarget({ redirect: true, url: "javascript:alert(1)" }, "/dashboard")).toBe("/dashboard");
   });
 });

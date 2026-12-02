@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
-import { handleMcpRequest, withOrgMeta } from "./handler";
+import { handleMcpRequest, isAllowedOrigin, withOrgMeta } from "./handler";
 import { tools } from "./tools";
 import { MCP_SERVER_ICONS } from "./mcp-icons";
 
@@ -119,5 +119,33 @@ describe("instructions", () => {
     expect(result.instructions).not.toContain("Never guess the organization");
     expect(result.instructions).not.toContain("ambiguous");
     expect(result.instructions).toContain("list_my_invitations");
+  });
+});
+
+describe("isAllowedOrigin: common agentic clients", () => {
+  test.each([
+    "https://claude.ai",
+    "https://claude.com",
+    "https://chatgpt.com",
+    "https://chat.openai.com",
+    "https://cursor.com",
+    "https://www.cursor.com",
+    "https://vscode.dev",
+    "https://insiders.vscode.dev",
+    "https://perplexity.ai",
+    "https://www.perplexity.ai",
+    "https://grok.com",
+    "http://localhost:6274",
+    "http://127.0.0.1:18787",
+    "http://[::1]:33418",
+  ])("%s is allowed", (origin) => {
+    expect(isAllowedOrigin(origin)).toBe(true);
+  });
+
+  test("no Origin (server-to-server) is allowed; unknown sites are not", () => {
+    expect(isAllowedOrigin(null)).toBe(true);
+    expect(isAllowedOrigin("https://evil.example")).toBe(false);
+    expect(isAllowedOrigin("https://localhost.evil.example")).toBe(false);
+    expect(isAllowedOrigin("null")).toBe(false);
   });
 });

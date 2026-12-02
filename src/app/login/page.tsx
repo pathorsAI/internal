@@ -15,7 +15,7 @@ import { useHydrated } from "@/hooks/use-hydrated";
 import { AuthShell } from "@/components/auth/auth-shell";
 import { formText } from "@/components/auth/form-text";
 import { afterSsoLookup, type AfterSsoLookupNote, type SsoLookupResult } from "./sso-lookup";
-import { authPageHref, resolveRedirectTarget } from "./redirect-target";
+import { authPageHref, postSignInTarget, resolveRedirectTarget } from "./redirect-target";
 import { loginNotice } from "./login-notice";
 
 function GoogleIcon() {
@@ -109,7 +109,7 @@ function SignInMethods() {
     // Failed to fetch，按鈕永遠卡在 submitting、OAuth 斷掉。Google / SSO 沒這問題
     // 是因為它們走整頁跳轉。所以這裡只用 email 登入「建立 session」，成功後由我們
     // 自己做整頁導頁——top-level navigation 跟著 302 到 claude.ai 不受 CORS 限制。
-    const { error } = await signIn.email({ email, password: formText(form, "password") });
+    const { data, error } = await signIn.email({ email, password: formText(form, "password") });
     if (error) {
       setPending(false);
       // 401 一律講「email 或密碼不正確」，不區分哪一個錯 —— 分開講就成了帳號探測。
@@ -118,8 +118,13 @@ function SignInMethods() {
       );
       return;
     }
-    // session 已建立，整頁導去 redirectTo（可能是 MCP authorize，會再 302 去 claude.ai）。
-    globalThis.location.href = redirectTo;
+    // session 已建立，整頁導去下一站。
+    // 被 MCP OAuth 帶進來時，better-auth mcp plugin 的 after hook 會在這次登入的回應裡
+    // 直接發好 code，伺服器把那個 302 改成 { redirect: true, url }（src/lib/auth-redirect.ts），
+    // better-auth client 已經導去 client 的 redirect_uri 了——這裡別再蓋成 redirectTo，
+    // 否則會多發一次 code、把第一張晾在那裡。其他情況照舊導去 redirectTo
+    // （可能是 MCP authorize，它會再 302 去 claude.ai，top-level 導航不受 CORS／form-action 影響）。
+    globalThis.location.href = postSignInTarget(data, redirectTo);
   }
 
   if (step === "password") {
