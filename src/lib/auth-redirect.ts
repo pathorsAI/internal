@@ -30,6 +30,20 @@
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+/**
+ * 只有這些 scheme 會被改寫成導頁。DCR 收任何 redirect_uri，若把 `javascript:` 之類接成
+ * 本站 origin 的 meta refresh／`<a href>`／`location.href`，就是一個 XSS 入口。
+ * 其他 scheme 回 400，不帶 Location、不回顯網址。
+ */
+export const NAVIGATION_PROTOCOLS: ReadonlySet<string> = new Set([
+  "https:",
+  "http:",
+  "cursor:",
+  "vscode:",
+  "vscode-insiders:",
+  "windsurf:",
+]);
+
 /** 我們自己的 MCP authorize：同源，但它下一跳一定是 client 的 redirect_uri。 */
 const MCP_AUTHORIZE_PATH = "/api/auth/mcp/authorize";
 
@@ -116,6 +130,11 @@ export function softenOffSiteRedirect(
 
   const url = target.toString();
   const headers = copyHeaders(response.headers);
+
+  if (!NAVIGATION_PROTOCOLS.has(target.protocol)) {
+    headers.set("content-type", "application/json");
+    return new Response(JSON.stringify({ message: "Unsupported OAuth redirect protocol" }), { status: 400, headers });
+  }
 
   if (isNavigation(request)) {
     headers.set("content-type", "text/html; charset=utf-8");
