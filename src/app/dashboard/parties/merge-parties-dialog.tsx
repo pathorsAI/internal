@@ -31,6 +31,7 @@ export type MergePartyOption = { id: number; name: string; txnCount: number };
 
 const COUNT_KEYS: (keyof MergeCounts)[] = [
   "transactions",
+  "settledAdvances",
   "projects",
   "contracts",
   "subscriptions",

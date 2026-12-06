@@ -142,6 +142,7 @@ const links = {
     similarTo: { "zh-TW": "跟 {names} 很像", en: "Similar to {names}" },
     counts: {
       transactions: { "zh-TW": "交易", en: "Transactions" },
+      settledAdvances: { "zh-TW": "代墊／撥款的代墊人", en: "Advance & reimbursement payers" },
       projects: { "zh-TW": "專案", en: "Projects" },
       subscriptions: { "zh-TW": "訂閱", en: "Subscriptions" },
       contracts: { "zh-TW": "合約", en: "Contracts" },

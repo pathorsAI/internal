@@ -50,7 +50,8 @@ function world(opts: { linked?: boolean; orgs?: { id: string; name: string; role
   const left: string[] = [];
   const typing: string[] = [];
   let busy = false;
-  let clock = Date.parse("2026-11-25T10:00:00Z");
+  // 卡片的 expiresAt 跟真實的 Date.now() 比，所以假時鐘要從現在起算，不能寫死日期
+  let clock = Date.now();
   let nextId = 1;
   let sentId = 1;
   let cardSeq = 1;
