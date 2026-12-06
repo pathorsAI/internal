@@ -2,10 +2,6 @@ import type { Dictionary } from "./dictionary";
 
 const advances = {
   title: { "zh-TW": "代墊／應付未還", en: "Advances & payables" },
-  description: {
-    "zh-TW": "員工或其他公司先替我們付、還沒還的費用",
-    en: "Expenses an employee or another company paid on our behalf that we haven't repaid yet",
-  },
   tooltipAria: { "zh-TW": "代墊說明", en: "About advances" },
   tooltipContent: {
     "zh-TW": "代墊已納入帳務（進項），還沒撥款還給代墊人。代墊人可以是員工，也可以是公司（例如關係企業先替我們付）。",
@@ -19,6 +15,7 @@ const advances = {
   companyBadge: { "zh-TW": "公司", en: "Company" },
   card: {
     totalLabel: { "zh-TW": "目前未還總額", en: "Total outstanding" },
+    count: { "zh-TW": "{count} 筆未還", en: "{count} outstanding" },
   },
   columns: {
     date: { "zh-TW": "日期", en: "Date" },

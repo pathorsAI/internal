@@ -7,14 +7,19 @@ import { Field, SelectField, TextField } from "@/components/form-field";
 import { DatePicker } from "@/components/date-picker";
 import { CurrencySelect } from "@/components/currency-select";
 import { PartyField } from "@/components/party-combobox";
+import { ProjectChoiceField, type ProjectChoiceOption } from "@/components/project-choice-field";
 import { DEFAULT_CURRENCY } from "@/lib/currency";
 import { SelectItem } from "@/components/ui/select";
+import { TaxFields } from "@/components/tax-fields";
+import type { TaxSetting } from "@/lib/tax-treatment";
 import {
   ContractBillingPlanFields,
   type BillingPlanDefaults,
 } from "./contract-billing-plan";
 
 export type Option = { id: number; name: string };
+/** 專案選項帶推導狀態（進行中 / 已完成 / 尚無合約 / 封存），選單上一起顯示 */
+export type ProjectOption = ProjectChoiceOption;
 
 export type ContractFormValues = {
   customerPartyId: number;
@@ -31,6 +36,9 @@ export type ContractFormValues = {
   status: string;
   note: string | null;
   fileUrl: string | null;
+  /** 合約自己存的稅別（NULL＝沿用組織預設） */
+  taxTreatment: string | null;
+  amountBasis: string | null;
 } & BillingPlanDefaults;
 
 /**
@@ -48,10 +56,13 @@ export function ContractFields({
   scheduleCount = 0,
   lockedScheduleCount = 0,
   extra,
+  orgTax,
 }: Readonly<{
   parties: Option[];
-  projects: Option[];
+  projects: ProjectOption[];
   values?: ContractFormValues;
+  /** 組織的稅別預設：新增時預選它，並提供「沿用組織預設」選項 */
+  orgTax: TaxSetting;
   summary?: { received: number; cost: number; remaining: number | null };
   /** 這張合約已有幾筆請款項目，以及其中已動過（不可重排）的筆數 */
   scheduleCount?: number;
@@ -100,18 +111,13 @@ export function ContractFields({
         required
         defaultName={values?.customerName ?? ""}
       />
-      <SelectField
-        name="projectId"
-        label={t("newDialog.project.label")}
-        placeholder={t("newDialog.project.placeholder")}
-        defaultValue={values?.projectId == null ? undefined : String(values.projectId)}
-      >
-        {projects.map((p) => (
-          <SelectItem key={p.id} value={String(p.id)}>
-            {p.name}
-          </SelectItem>
-        ))}
-      </SelectField>
+      <Field label={t("newDialog.project.label")}>
+        {/* 新增時預設「新專案（同合約名）」；編輯時預設目前的專案，沒有就是「不歸屬專案」 */}
+        <ProjectChoiceField
+          projects={projects}
+          defaultChoice={values ? (values.projectId ?? "none") : "new"}
+        />
+      </Field>
       <TextField
         name="title"
         label={t("newDialog.titleField.label")}
@@ -132,6 +138,13 @@ export function ContractFields({
       <Field label={t("newDialog.currency")}>
         <CurrencySelect defaultValue={values?.currency} onValueChange={setCurrency} />
       </Field>
+      {/* 新增時預選「沿用組織預設（…）」：畫面看得到組織的值，存成 NULL，之後改組織預設會跟著變。
+          編輯時回填合約自己存的值（NULL＝沿用）。綁在合約上的訂閱與請款項目都跟著它。 */}
+      <TaxFields
+        treatment={values ? values.taxTreatment : null}
+        basis={values ? values.amountBasis : null}
+        orgDefault={orgTax}
+      />
       <SelectField
         name="status"
         label={t("newDialog.status")}

@@ -30,12 +30,13 @@ This document describes two paths:
 | Postgres | Any Postgres. Schema is introspect-only (`bun run db:pull`); migrations under [`migrations/`](../migrations) are plain forward-only SQL, applied with `bun run db:apply` (see [Migrations](#migrations)). |
 | A Postgres driver | Picked at runtime, no code change: Neon hosts use Neon's HTTP driver, everything else uses node-postgres (`pg`), and a Cloudflare Hyperdrive binding is used when present. Override with `DATABASE_DRIVER`. See [Database driver](#database-driver). |
 | File storage *(document uploads, avatars)* | Cloudflare R2 binding, any S3-compatible bucket, or a local directory. Picked by `STORAGE_DRIVER` — see [File storage](#file-storage). |
-| Env vars | `DATABASE_URL` (optional: `DATABASE_DRIVER`, `DATABASE_POOL_MAX`), `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `FIELD_ENCRYPTION_KEYS`, `RESEND_API_KEY`, `RESEND_FROM` (optional: `TRUSTED_ORIGINS`, `RATE_LIMIT_STORAGE`, `OIDC_ISSUER`, `STORAGE_DRIVER` + its settings). See [`.env.example`](../.env.example). |
+| Env vars | `DATABASE_URL` (optional: `DATABASE_DRIVER`, `DATABASE_POOL_MAX`), `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `FIELD_ENCRYPTION_KEYS`, `RESEND_API_KEY`, `RESEND_FROM` (optional: `OPENROUTER_API_KEY` for the in-app AI assistant, `TRUSTED_ORIGINS`, `RATE_LIMIT_STORAGE`, `OIDC_ISSUER`, `STORAGE_DRIVER` + its settings). See [`.env.example`](../.env.example). |
 | `OIDC_SIGNING_KEY` | Optional. RSA private key (PKCS#8, base64 one line or PEM) used to sign per-organization OIDC JWTs for GCP Workload Identity Federation (keyless GCP billing). Without it, GCP can only be connected with a service account key. |
 | `RESEND_API_KEY` | [Resend](https://resend.com) API key. **Required in production** for public sign-up (`/signup` sends a confirmation link) and forgot-password (`/reset-password` links). Without it those emails are not sent — the pages still say "check your inbox", and the Worker log shows `[auth-email] failed to send …`. In development (`NODE_ENV !== "production"`) a missing key prints each email, link included, to the server console instead. |
 | `RESEND_FROM` | Sender, e.g. `My App <noreply@example.com>`. **Required in production** — there is no built-in default; without it sending fails (logged as `[auth-email] failed to send …`) instead of spoofing someone else's domain. The domain must be verified in Resend. |
 | `TRUSTED_ORIGINS` *(optional)* | Comma-separated extra origins allowed through better-auth's CSRF/origin check (and as browser origins for `/mcp`). `BETTER_AUTH_URL`'s origin is always trusted; `http://localhost:3000` is added only when `NODE_ENV !== "production"`. List every hostname users sign in on (e.g. custom domain **and** `*.workers.dev`). |
 | `RATE_LIMIT_STORAGE` *(optional)* | `database` stores better-auth rate-limit counters in the `rate_limit` table (migration 0034) so they are shared across Worker isolates. Default: per-isolate memory. Costs an extra DB read + write per auth request. |
+| `API_RATE_LIMIT_MAX`, `API_RATE_LIMIT_WINDOW` *(optional)* | Per-API-key limit for `/api/v1` and API-key calls to `/mcp`: max requests per window (seconds). Default 120 / 60. Uses the same storage as `RATE_LIMIT_STORAGE`. See [api.md](./api.md). |
 | `FIELD_ENCRYPTION_KEYS` | Keyring for AES-256-GCM field-level encryption (integration credentials, employee bank account numbers, national IDs): `kid1:base64key,kid2:base64key`, each key 32 random bytes (`openssl rand -base64 32`). The **first** entry encrypts new writes; all entries are tried by kid on read. Ciphertext is bound to its column + organization (AES-GCM associated data), so it cannot be copied to another row or org. Rotate: prepend a new key, run `bun run scripts/reencrypt-fields.ts --apply` until the dry run shows nothing left, then drop the old key. **Losing a key makes values encrypted with it unreadable.** |
 | `FIELD_ENCRYPTION_KEY` *(legacy)* | The old single key (kid `legacy`). Keep it set while any `v1:` / `v2:legacy:` ciphertext remains — it is required to read them. If `FIELD_ENCRYPTION_KEYS` is unset it is also used for new writes (as `v2:legacy:`, never `v1`). |
 
@@ -110,6 +111,66 @@ Two things worth knowing:
 Secrets set with `wrangler secret put` live on the Worker, not in the build, so
 they survive every Workers Builds deploy and do not need to be re-entered.
 
+### Cold starts and the webpack build
+
+Cloudflare spreads requests over many isolates, and on a low-traffic site most
+requests land on a fresh one. A fresh isolate has to load the whole Worker
+script before it can answer, so **script size is response time**. Measured on
+2026-11-25 (Singapore, via a route that returns a string without touching Next):
+
+| Build | Upload (gzip) | Cold request | Warm request |
+| --- | --- | --- | --- |
+| Turbopack (`next build`, the Next 16 default) | 56 MB (12 MB) | 2–4 s | 0.4 s |
+| webpack (`next build --webpack`) | 25 MB (5 MB) | 1–1.5 s | 0.4 s |
+
+Turbopack emits a separate server chunk group per route, so the shared server
+code (auth, DB, zod schemas…) is copied into dozens of chunks; webpack shares
+it. That is why `package.json`'s `build` script passes `--webpack`. `next dev`
+still uses Turbopack. Keep an eye on the upload size wrangler prints on deploy:
+if it creeps back up, every request gets slower.
+
+`placement.region` is not the cause: a tiny Worker with and without it sees the
+same spread over isolates and answers cold in ~0.35 s.
+
+### Webhook front (`pathors-internal-webhook-ack`)
+
+Even at 1–1.5 s a cold start is too slow for LINE's webhook Verify / test call,
+which times out. The two chat webhooks are therefore served by a separate,
+4 KB Worker in [`workers/webhook-ack/`](../workers/webhook-ack/index.ts). A
+Workers route on the same hostname (routes win over the Custom Domain) sends
+`internal.pathors.com/api/channels/{line,whatsapp}/webhook` to it; everything
+else still goes to `pathors-internal`. On a POST it:
+
+1. verifies the signature with the same code the app uses
+   (`src/lib/channels/signature.ts`),
+2. puts the raw body (base64) and the signature header on the existing
+   `pathors-internal-chat` queue as a `{ kind: "raw" }` job,
+3. answers `200` (`500` if the queue refuses, so the platform redelivers).
+
+The app's `queue()` re-verifies, parses, dedupes and fans the raw job out into
+the usual `event` jobs (`handleRawWebhookJob` in `src/lib/channels/webhook.ts`).
+A failure there is retried by the queue, so no message is lost. Bodies too big
+for a queue message, and the WhatsApp `GET` handshake, are forwarded
+synchronously to the app through a service binding.
+
+It is not covered by Workers Builds. It needs the same `LINE_CHANNEL_SECRET`
+(and `WHATSAPP_APP_SECRET` if WhatsApp is on) as the app; a provider without its
+secret answers `404`, like the app. **Deploy order matters**: the app must
+already understand `raw` jobs, so deploy `pathors-internal` first. Then do the
+first deploy of the front together with its secrets, otherwise the webhooks answer
+`404` between the route going live and the secret being set:
+
+```bash
+bunx wrangler deploy -c workers/webhook-ack/wrangler.jsonc --secrets-file <.env with only those secrets>
+```
+
+Later code changes: plain `bunx wrangler deploy -c workers/webhook-ack/wrangler.jsonc`
+(secrets are kept).
+
+Self-hosting without it is fine: the webhooks still work, they are just as slow
+as any other cold request. Change the route patterns to your own hostname, or
+skip this Worker.
+
 ### Secrets
 
 Local dev reads `.env.local`. For the deployed Worker, set secrets with wrangler
@@ -122,6 +183,7 @@ echo "$GOOGLE_CLIENT_ID"   | bunx wrangler secret put GOOGLE_CLIENT_ID
 echo "$FIELD_ENCRYPTION_KEYS" | bunx wrangler secret put FIELD_ENCRYPTION_KEYS
 echo "$OIDC_SIGNING_KEY"     | bunx wrangler secret put OIDC_SIGNING_KEY
 echo "$RESEND_API_KEY"     | bunx wrangler secret put RESEND_API_KEY
+echo "$OPENROUTER_API_KEY" | bunx wrangler secret put OPENROUTER_API_KEY   # optional: in-app AI assistant
 # …and GOOGLE_CLIENT_SECRET, BETTER_AUTH_URL. RESEND_FROM / TRUSTED_ORIGINS / OIDC_ISSUER are
 # plain vars in wrangler.jsonc — change them to your own values.
 ```

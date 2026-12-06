@@ -11,7 +11,7 @@ import { AuditMeta } from "@/components/audit-meta";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, SelectField, TextField } from "@/components/form-field";
-import { Badge } from "@/components/ui/badge";
+import { StatusTag } from "@/components/ds/status-dot";
 import { DeleteButton } from "@/components/delete-button";
 import { useRowDialogClose } from "@/components/row-dialog";
 import {
@@ -34,6 +34,7 @@ import { CategoryCombobox } from "./category-combobox";
 import { AdvancePayerField } from "./advance-payer-field";
 import { PartyCombobox } from "@/components/party-combobox";
 import { ContractCombobox, type ContractOption } from "./contract-combobox";
+import { AllocatePaymentButton } from "@/components/payment-allocation-sheet";
 
 const initial: ActionState = { ok: false };
 
@@ -76,6 +77,9 @@ type Txn = {
   conversionText?: string | null;
   projectId: number | null;
   contractId: number | null;
+  /** 銀行自己的備註原文與交易參考號（對帳單匯入、Wise 同步、AI 從截圖讀的）。 */
+  bankMemo?: string | null;
+  bankRef?: string | null;
 };
 
 export function EditTransactionForm({
@@ -201,7 +205,7 @@ export function EditTransactionForm({
 
         <div className="flex items-center gap-2 text-sm text-muted-foreground sm:col-span-2">
           {t("form.typeLabel")}
-          <Badge variant="secondary">{typeLabel[txn.type] ?? txn.type}</Badge>
+          <StatusTag>{typeLabel[txn.type] ?? txn.type}</StatusTag>
           <span className="text-xs">{t("form.typeLocked")}</span>
         </div>
 
@@ -232,6 +236,16 @@ export function EditTransactionForm({
           wide
           defaultValue={txn.description ?? ""}
         />
+        <div className="grid gap-1.5 sm:col-span-2">
+          <TextField
+            name="bankMemo"
+            label={t("form.bankMemo")}
+            wide
+            defaultValue={txn.bankMemo ?? ""}
+          />
+          <p className="text-xs text-muted-foreground">{t("form.bankMemoHint")}</p>
+        </div>
+        <TextField name="bankRef" label={t("form.bankRef")} defaultValue={txn.bankRef ?? ""} />
 
         {isTransfer ? null : (
           <ReportingFields book={txn.book} billed={billed} onBilledChange={setBilled} />
@@ -259,6 +273,9 @@ export function EditTransactionForm({
   );
 }
 
+/** 從聊天收進來的憑證要標出是誰從哪個 app 傳的。 */
+const CHANNEL_NAME: Record<"line" | "whatsapp", string> = { line: "LINE", whatsapp: "WhatsApp" };
+
 function AttachedDocs({ docs }: Readonly<{ docs: TxnDocument[] }>) {
   const t = useTranslations("transactions");
   if (docs.length === 0) return null;
@@ -269,13 +286,11 @@ function AttachedDocs({ docs }: Readonly<{ docs: TxnDocument[] }>) {
         {docs.map((d) => (
           <li key={d.id} className="flex items-center gap-2 px-3 py-2 text-sm">
             <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="rounded bg-muted px-1.5 py-0.5 text-xs">
+            <span className="rounded-sm bg-muted px-1.5 py-0.5 text-xs">
               {t(`form.docLabel.${docLabelKey(d.docType, d.invoiceKind)}`)}
             </span>
             {d.invoiceKind === "paper" ? (
-              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-700">
-                {t("form.needsNotifyAccountant")}
-              </span>
+              <StatusTag tone="warning">{t("form.needsNotifyAccountant")}</StatusTag>
             ) : null}
             <a
               href={`/api/documents/${d.id}`}
@@ -285,6 +300,13 @@ function AttachedDocs({ docs }: Readonly<{ docs: TxnDocument[] }>) {
             >
               {d.fileName ?? t("form.viewFile")}
             </a>
+            {d.source === "line" || d.source === "whatsapp" ? (
+              <span className="shrink-0 text-xs text-muted-foreground">
+                {d.uploadedByName
+                  ? t("form.uploadedVia", { name: d.uploadedByName, channel: CHANNEL_NAME[d.source] })
+                  : t("form.uploadedViaAnon", { channel: CHANNEL_NAME[d.source] })}
+              </span>
+            ) : null}
             <span className="ml-auto">
               <DeleteButton action={deleteTransactionDocument} id={d.id} />
             </span>
@@ -441,6 +463,12 @@ function PartyAccountFields({
       <Field label={t("form.contract")} wide>
         <ContractCombobox contracts={contracts} defaultId={txn.contractId} />
       </Field>
+      {isIncome ? (
+        <div className="flex flex-col gap-2 rounded-md border px-3 py-2.5 sm:col-span-2 sm:flex-row sm:items-center sm:justify-between">
+          <span className="text-xs text-muted-foreground">{t("form.allocationHint")}</span>
+          <AllocatePaymentButton transactionId={txn.id} />
+        </div>
+      ) : null}
     </>
   );
 }

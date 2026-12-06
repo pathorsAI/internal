@@ -122,3 +122,21 @@ export function toSearchParams(
   }
   return params;
 }
+
+/**
+ * 密碼登入成功之後要整頁導去哪。
+ *
+ * 從 MCP OAuth 進來的人，登入那一下的回應就已經是「去 client 的 redirect_uri（帶 code）」：
+ * better-auth mcp plugin 的 after hook 把回應換成 302，再由 /api/auth 的 POST handler 改成
+ * `{ redirect: true, url }`（src/lib/auth-redirect.ts）。那個 url 是 client 自己註冊過、
+ * authorize 逐字比對過的 redirect_uri，照用；其他情況退回 redirectTo。
+ */
+export function postSignInTarget(data: unknown, redirectTo: string): string {
+  if (data && typeof data === "object" && "redirect" in data && "url" in data) {
+    const { redirect, url } = data as { redirect: unknown; url: unknown };
+    if (redirect === true && typeof url === "string" && url && !/^\s*(?:javascript|data|vbscript):/i.test(url)) {
+      return url;
+    }
+  }
+  return redirectTo;
+}

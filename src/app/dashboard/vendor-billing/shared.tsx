@@ -3,6 +3,7 @@
 import * as React from "react";
 import { useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/badge";
+import { StatusTag } from "@/components/ds/status-dot";
 import { Button } from "@/components/ui/button";
 import { TableRow } from "@/components/ui/table";
 import {
@@ -27,7 +28,8 @@ import {
   type VendorProvider,
 } from "@/lib/vendor-billing/inputs";
 import { MATCH_STATUSES, type MatchStatus } from "@/lib/vendor-billing/match";
-import type { TxnBrief } from "@/lib/vendor-billing/service";
+import type { PeriodStatus } from "@/lib/recurring-expenses";
+import type { BillingAccountRow, TxnBrief } from "@/lib/vendor-billing/service";
 
 // 廠商計費頁各元件共用的小零件：型別守衛、chip、日期字串、可點的表格列。
 
@@ -89,22 +91,22 @@ export function ProviderBadge({ provider }: Readonly<{ provider: string }>) {
   return <Badge variant="outline">{t(`provider.${asProvider(provider)}`)}</Badge>;
 }
 
-const matchClass: Record<MatchStatus, string> = {
-  unmatched: "border-amber-500/40 text-amber-700 dark:text-amber-400",
-  suggested: "border-sky-500/40 text-sky-700 dark:text-sky-400",
-  matched: "border-emerald-500/40 text-emerald-700 dark:text-emerald-400",
-  manual: "border-emerald-500/40 text-emerald-700 dark:text-emerald-400",
-  created: "border-emerald-500/40 text-emerald-700 dark:text-emerald-400",
-  ignored: "text-muted-foreground",
+const matchTone: Record<MatchStatus, "warning" | "primary" | "income" | "neutral"> = {
+  unmatched: "warning",
+  suggested: "primary",
+  matched: "income",
+  manual: "income",
+  created: "income",
+  ignored: "neutral",
 };
 
 export function MatchChip({ status }: Readonly<{ status: string }>) {
   const t = useTranslations("vendorBilling");
   const s = asMatch(status);
   return (
-    <Badge variant="outline" className={matchClass[s]}>
+    <StatusTag tone={matchTone[s]} className={s === "ignored" ? "text-muted-foreground" : undefined}>
       {t(`match.${s}`)}
-    </Badge>
+    </StatusTag>
   );
 }
 
@@ -112,18 +114,10 @@ export function MatchChip({ status }: Readonly<{ status: string }>) {
 export function AccountStatusChip({ status }: Readonly<{ status: string }>) {
   const t = useTranslations("vendorBilling");
   if (status === "missing") {
-    return (
-      <Badge variant="outline" className="border-destructive/40 text-destructive">
-        {t("status.missing")}
-      </Badge>
-    );
+    return <StatusTag tone="risk">{t("status.missing")}</StatusTag>;
   }
   if (status === "closed") {
-    return (
-      <Badge variant="outline" className="text-muted-foreground">
-        {t("status.closed")}
-      </Badge>
-    );
+    return <StatusTag tone="neutral">{t("status.closed")}</StatusTag>;
   }
   return null;
 }
@@ -138,16 +132,44 @@ export function ExpiryChip({
   const exp = cardExpiry(month, year, today);
   if (!exp || exp.state === "ok") return null;
   if (exp.state === "expired") {
+    return <StatusTag tone="risk">{t("cell.expired")}</StatusTag>;
+  }
+  return <StatusTag tone="warning">{t("cell.daysLeft", { days: exp.daysLeft })}</StatusTag>;
+}
+
+/** 固定支出的週期文字：每月 / 每 N 個月 / 用量計費；沒排程回 null。 */
+export function scheduleText(a: Pick<BillingAccountRow, "schedule" | "intervalMonths">, t: VbT): string | null {
+  if (a.schedule === "usage") return t("schedule.usageShort");
+  if (a.schedule !== "fixed") return null;
+  return a.intervalMonths === 1 ? t("schedule.monthly") : t("schedule.everyNMonths", { months: a.intervalMonths });
+}
+
+/**
+ * 這期付了沒：已付綠色、fixed 扣款日已過還沒看到琥珀色（usage 的月份還沒過完，未見扣款是正常的，灰色）、
+ * 還沒開始扣灰色。
+ */
+export function PeriodStatusChip({
+  status,
+  schedule,
+}: Readonly<{ status: PeriodStatus | undefined; schedule: string | null }>) {
+  const t = useTranslations("vendorBilling");
+  if (!status) return null;
+  const title =
+    status.windowStart && status.windowEnd
+      ? t("schedule.window", { start: day(status.windowStart), end: day(status.windowEnd) })
+      : undefined;
+  if (status.state === "paid") {
     return (
-      <Badge variant="outline" className="border-destructive/40 text-destructive">
-        {t("cell.expired")}
-      </Badge>
+      <span title={title}>
+        <StatusTag tone="income">{t(status.via === "invoice" ? "schedule.status.paidInvoice" : "schedule.status.paid")}</StatusTag>
+      </span>
     );
   }
+  if (status.state === "upcoming") return <StatusTag tone="neutral">{t("schedule.status.upcoming")}</StatusTag>;
   return (
-    <Badge variant="outline" className="border-amber-500/40 text-amber-700 dark:text-amber-400">
-      {t("cell.daysLeft", { days: exp.daysLeft })}
-    </Badge>
+    <span title={title}>
+      <StatusTag tone={schedule === "fixed" ? "warning" : "neutral"}>{t("schedule.status.unpaid")}</StatusTag>
+    </span>
   );
 }
 
@@ -276,7 +298,7 @@ export function FormActions({
         <Button
           type="button"
           variant="ghost"
-          className="text-destructive hover:text-destructive"
+          className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
           onClick={onDelete}
           disabled={saving || deleting}
         >

@@ -2,9 +2,10 @@ import { Fragment } from "react";
 import Link from "next/link";
 import { PageHeader } from "@/components/page-header";
 import { BookBadge } from "@/components/book-badge";
-import { Badge } from "@/components/ui/badge";
+import { StatusTag } from "@/components/ds/status-dot";
 import { TableCard } from "@/components/table-card";
 import { EmptyState } from "@/components/empty-state";
+import { ReceiptText } from "lucide-react";
 import {
   Table,
   TableBody,
@@ -31,7 +32,7 @@ import {
 } from "@/db/queries";
 import { PaginationNav } from "@/components/pagination-nav";
 import type { ContractOption } from "./contract-combobox";
-import { formatCurrency, formatDate, formatDateTime } from "@/lib/format";
+import { formatDate, formatDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { NewTransactionDialog } from "./new-transaction-dialog";
 import { DeleteButton } from "@/components/delete-button";
@@ -39,13 +40,15 @@ import { deleteTransaction } from "@/db/mutations";
 import { RowDialog } from "@/components/row-dialog";
 import { EditTransactionForm } from "./edit-transaction-form";
 import { TransactionFilters } from "./transaction-filters";
-import { txnTypeColor } from "@/components/amount";
+import { Amount, amountKind } from "@/components/amount";
 import { conversionCurrencies, externalSingleLegSide } from "@/lib/external-transfer";
 import { requireOrg } from "@/lib/session";
 import { formatAccountShort } from "@/lib/employee-accounts";
 import { getTranslations } from "next-intl/server";
 import { PartyAvatar } from "@/components/party-avatar";
 import { parseIdsParam } from "@/lib/ids-param";
+import { getDb } from "@/db";
+import { countPendingLinks, pendingLinkIdsAmong } from "@/lib/linking/pending";
 
 export const dynamic = "force-dynamic";
 
@@ -76,6 +79,9 @@ function TransactionRow({
   uncategorizedLabel,
   needsReviewLabel,
   needsReviewHint,
+  pendingLink,
+  pendingLinkLabel,
+  pendingLinkHint,
   conversionLabel,
   categories,
   parties,
@@ -95,6 +101,10 @@ function TransactionRow({
   needsReviewLabel: string;
   /** 待確認 chip 的說明；{source} 會換成來源（wise）。 */
   needsReviewHint: (source: string) => string;
+  /** 待連結（review_reason 待處理）：顯示一個連到待連結頁的標記 */
+  pendingLink: boolean;
+  pendingLinkLabel: string;
+  pendingLinkHint: string;
   /** 外部同步的單腳轉帳（Wise 換匯）的類型標籤，例如「換匯 USD → THB」。 */
   conversionLabel: (c: { from: string; to: string } | null) => string;
   categories: Opt[];
@@ -135,10 +145,10 @@ function TransactionRow({
                     avatarVersion={partyAvatarVersion}
                     size="sm"
                   />
-                  <span className="truncate">{t.partyName}</span>
+                  <span className="truncate font-medium">{t.partyName}</span>
                 </span>
               ) : (
-                <span className="truncate">{t.settleName ?? "—"}</span>
+                <span className="truncate font-medium">{t.settleName ?? "—"}</span>
               )}
               {t.settleToAccountLast5 ? (
                 <span className="truncate text-xs text-muted-foreground">
@@ -151,40 +161,49 @@ function TransactionRow({
                   })}
                 </span>
               ) : null}
-              <div className="flex flex-wrap gap-1">
-                <Badge variant="secondary" className="w-fit font-normal">
-                  {typeText}
-                </Badge>
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="truncate text-xs text-muted-foreground">{typeText}</span>
                 {t.needsReview ? (
-                  <Badge
-                    variant="outline"
-                    className="w-fit border-amber-500/50 font-normal text-amber-700 dark:text-amber-400"
-                    title={needsReviewHint(t.externalSource ?? "—")}
-                  >
-                    {needsReviewLabel}
-                  </Badge>
+                  <span title={needsReviewHint(t.externalSource ?? "—")}>
+                    <StatusTag tone="warning">{needsReviewLabel}</StatusTag>
+                  </span>
+                ) : null}
+                {pendingLink ? (
+                  <Link href="/dashboard/links" title={pendingLinkHint}>
+                    <StatusTag tone="primary">{pendingLinkLabel}</StatusTag>
+                  </Link>
                 ) : null}
               </div>
             </div>
           </TableCell>
-          <TableCell className="truncate text-muted-foreground">
-            {t.description ?? "—"}
-          </TableCell>
-          <TableCell className="truncate">{t.categoryName ?? uncategorizedLabel}</TableCell>
           <TableCell>
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="truncate">{t.description ?? "—"}</span>
+              {/* 銀行自己的備註原文（對帳單／Wise），跟人寫的說明分開顯示 */}
+              {t.bankMemo ? (
+                <span className="truncate text-xs text-muted-foreground" title={t.bankMemo}>
+                  {t.bankMemo}
+                </span>
+              ) : null}
+            </div>
+          </TableCell>
+          <TableCell className="truncate text-muted-foreground">
+            {t.categoryName ?? uncategorizedLabel}
+          </TableCell>
+          <TableCell className="overflow-hidden">
             <BookBadge book={t.book} />
           </TableCell>
           <TableCell className="truncate text-xs text-muted-foreground">
             {[t.fromAccount, t.toAccount].filter(Boolean).join(" → ") || "—"}
           </TableCell>
-          <TableCell className="text-xs text-muted-foreground">
+          <TableCell className="text-xs text-subtle-foreground">
             <div className="flex min-w-0 flex-col">
               <span className="truncate">{formatDateTime(t.updatedAt)}</span>
               {updater ? <span className="truncate">{updater}</span> : null}
             </div>
           </TableCell>
-          <TableCell className={cn("text-right font-medium tabular-nums", txnTypeColor(t.type))}>
-            {formatCurrency(t.amount, t.currency)}
+          <TableCell className="text-right font-medium">
+            <Amount value={t.amount} currency={t.currency} kind={amountKind(t.type)} />
           </TableCell>
         </>
       }
@@ -211,6 +230,8 @@ function TransactionRow({
           conversionText: singleLeg ? typeText : null,
           projectId: t.projectId,
           contractId: t.contractId,
+          bankMemo: t.bankMemo,
+          bankRef: t.bankRef,
         }}
         categories={categories}
         parties={parties}
@@ -238,6 +259,95 @@ function idOrNoneParam(v: string | undefined): number | "none" | undefined {
   return v === "none" ? "none" : idParam(v);
 }
 
+/** 解析網址上的篩選參數，得出列表查詢條件與要帶回網址的值。 */
+function parseTransactionFilters(params: {
+  book?: string;
+  category?: string;
+  account?: string;
+  period?: string;
+  page?: string;
+  review?: string;
+  party?: string;
+  ids?: string | string[];
+  link?: string;
+  q?: string;
+}) {
+  const { book, category, account, period, page: pageParam, review, party, ids: idsParam, link, q: qParam } = params;
+  const active = (["internal", "external", "both"].includes(book ?? "") ? book : undefined) as
+    | Book
+    | undefined;
+  const categoryId = idOrNoneParam(category);
+  const accountId = idParam(account);
+  const partyId = idOrNoneParam(party);
+  const page = Math.max(1, Math.trunc(Number(pageParam)) || 1);
+  const needsReview = review === "1" ? true : undefined;
+  const ids = parseIdsParam(idsParam) ?? undefined;
+  const idsQuery = ids?.join(",");
+  const pendingLink = link === "pending" ? true : undefined;
+  const linkQuery = pendingLink ? "pending" : undefined;
+  const q = qParam?.trim() || undefined;
+  const filters = { book: active, categoryId, accountId, partyId, period, needsReview, ids, pendingLink, q };
+  return { active, partyId, page, needsReview, ids, idsQuery, pendingLink, linkQuery, q, filters };
+}
+
+/** 網址 query：拿掉 undefined 的鍵（鍵的順序照傳入的物件，覆寫既有鍵不會改變順序）。 */
+function definedQuery(entries: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(entries).filter((e): e is [string, string] => e[1] !== undefined),
+  );
+}
+
+const NOTICE_LINK_CLASS = "text-muted-foreground underline-offset-2 hover:underline";
+
+/** 「待確認」提示列：切換只看自動匯入、待確認的列。query 是其餘要保留的篩選。 */
+async function ReviewNotice({
+  reviewCount,
+  needsReview,
+  query,
+}: Readonly<{ reviewCount: number; needsReview: boolean; query: Record<string, string | undefined> }>) {
+  const tr = await getTranslations("transactions");
+  return (
+    <div className="flex items-center gap-2 text-sm">
+      <StatusTag tone="warning">{tr("review.count", { count: reviewCount })}</StatusTag>
+      <Link
+        className={NOTICE_LINK_CLASS}
+        href={{
+          pathname: "/dashboard/transactions",
+          query: definedQuery({ ...query, review: needsReview ? undefined : "1" }),
+        }}
+      >
+        {needsReview ? tr("review.showAll") : tr("review.showOnly")}
+      </Link>
+    </div>
+  );
+}
+
+/** 「待連結」提示列：切換只看待連結的列，另附連到待連結頁。query 是其餘要保留的篩選。 */
+async function PendingLinkNotice({
+  pendingLinkCount,
+  pendingLink,
+  query,
+}: Readonly<{ pendingLinkCount: number; pendingLink: boolean; query: Record<string, string | undefined> }>) {
+  const tl = await getTranslations("links");
+  return (
+    <div className="flex items-center gap-2 text-sm">
+      <StatusTag tone="primary">{tl("count", { count: pendingLinkCount })}</StatusTag>
+      <Link
+        className={NOTICE_LINK_CLASS}
+        href={{
+          pathname: "/dashboard/transactions",
+          query: definedQuery({ ...query, link: pendingLink ? undefined : "pending" }),
+        }}
+      >
+        {pendingLink ? tl("transactions.showAll") : tl("transactions.showOnly")}
+      </Link>
+      <Link className={NOTICE_LINK_CLASS} href="/dashboard/links">
+        {tl("transactions.open")}
+      </Link>
+    </div>
+  );
+}
+
 export default async function TransactionsPage({
   searchParams,
 }: Readonly<{
@@ -253,10 +363,15 @@ export default async function TransactionsPage({
     party?: string;
     /** ids=1,2,3：只看這幾筆（Discord 通知連到這裡）。 */
     ids?: string | string[];
+    /** link=pending：只看待連結（還沒確定屬於哪一筆請款 / 訂閱 / 合約，或對象待確認）。 */
+    link?: string;
+    /** 文字搜尋：說明、銀行備註、銀行參考號、對象名稱。 */
+    q?: string;
   }>;
 }>) {
   const { orgId } = await requireOrg();
   const tr = await getTranslations("transactions");
+  const tl = await getTranslations("links");
   const typeLabel: Record<string, string> = {
     expense: tr("type.expense"),
     income: tr("type.income"),
@@ -267,28 +382,20 @@ export default async function TransactionsPage({
   // table-fixed 下，欄寬由表頭決定，各月份共用同一組欄寬 → 金額欄永遠對齊
   const COLUMNS: { label: string; width: string; align?: "right" }[] = [
     { label: tr("columns.date"), width: "w-24" },
-    { label: tr("columns.counterparty"), width: "w-44" },
+    { label: tr("columns.counterparty"), width: "w-52" },
     { label: tr("columns.description"), width: "" },
     { label: tr("columns.category"), width: "w-28" },
-    { label: tr("columns.book"), width: "w-20" },
-    { label: tr("columns.account"), width: "w-40" },
-    { label: tr("columns.lastUpdated"), width: "w-36" },
+    { label: tr("columns.book"), width: "w-32" },
+    { label: tr("columns.account"), width: "w-36" },
+    { label: tr("columns.lastUpdated"), width: "w-32" },
     { label: tr("columns.amount"), width: "w-32", align: "right" },
   ];
-  const { book, category, account, period, page: pageParam, review, party, ids: idsParam } =
-    await searchParams;
-  const active = (["internal", "external", "both"].includes(book ?? "") ? book : undefined) as
-    | Book
-    | undefined;
-  const categoryId = idOrNoneParam(category);
-  const accountId = idParam(account);
-  const partyId = idOrNoneParam(party);
-  const page = Math.max(1, Math.trunc(Number(pageParam)) || 1);
-  const needsReview = review === "1" ? true : undefined;
-  const ids = parseIdsParam(idsParam) ?? undefined;
-  const idsQuery = ids?.join(",");
-  const filters = { book: active, categoryId, accountId, partyId, period, needsReview, ids };
-  const [rows, total, accounts, categories, parties, employees, projects, contracts, months, reviewCount] =
+  const params = await searchParams;
+  const { book, category, account, period, review, party } = params;
+  const { active, partyId, page, needsReview, ids, idsQuery, pendingLink, linkQuery, q, filters } =
+    parseTransactionFilters(params);
+  const db = getDb();
+  const [rows, total, accounts, categories, parties, employees, projects, contracts, months, reviewCount, pendingLinkCount] =
     await Promise.all([
       listTransactions(orgId, filters, PAGE_SIZE, (page - 1) * PAGE_SIZE),
       countTransactions(orgId, filters),
@@ -300,11 +407,13 @@ export default async function TransactionsPage({
       listContractOptions(orgId),
       listTransactionMonths(orgId),
       countTransactions(orgId, { needsReview: true }),
+      countPendingLinks(db, orgId),
     ]);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const [docsMap, auditMap] = await Promise.all([
+  const [docsMap, auditMap, pendingLinkIds] = await Promise.all([
     listDocumentsForTransactions(orgId, rows.map((r) => r.id)),
     getAuditMeta(orgId, "transaction", rows.map((r) => r.id)),
+    pendingLinkIdsAmong(db, orgId, rows.map((r) => r.id)),
   ]);
   const partyOpts = parties.map((s) => ({ id: s.id, name: s.name }));
   const avatarByParty = new Map(parties.map((s) => [s.id, s.avatarVersion]));
@@ -320,7 +429,7 @@ export default async function TransactionsPage({
 
   return (
     <>
-      <PageHeader title={tr("page.title")} description={tr("page.description")}>
+      <PageHeader title={tr("page.title")}>
         <NewTransactionDialog
           accounts={accounts.map((a) => ({ id: a.id, name: a.name, currency: a.currency }))}
           categories={categories}
@@ -341,43 +450,28 @@ export default async function TransactionsPage({
         account={account}
         party={partyId === undefined ? undefined : String(partyId)}
         period={period}
+        q={q}
       />
 
       {reviewCount > 0 || needsReview ? (
-        <div className="flex items-center gap-2 text-sm">
-          <Badge
-            variant="outline"
-            className="border-amber-500/50 font-normal text-amber-700 dark:text-amber-400"
-          >
-            {tr("review.count", { count: reviewCount })}
-          </Badge>
-          <Link
-            className="text-muted-foreground underline-offset-2 hover:underline"
-            href={{
-              pathname: "/dashboard/transactions",
-              query: Object.fromEntries(
-                Object.entries({
-                  book,
-                  category,
-                  account,
-                  party,
-                  period,
-                  review: needsReview ? undefined : "1",
-                  ids: idsQuery,
-                }).filter(([, v]) => v !== undefined),
-              ),
-            }}
-          >
-            {needsReview ? tr("review.showAll") : tr("review.showOnly")}
-          </Link>
-        </div>
+        <ReviewNotice
+          reviewCount={reviewCount}
+          needsReview={needsReview === true}
+          query={{ book, category, account, party, period, review: undefined, ids: idsQuery, link: linkQuery, q }}
+        />
+      ) : null}
+
+      {pendingLinkCount > 0 || pendingLink ? (
+        <PendingLinkNotice
+          pendingLinkCount={pendingLinkCount}
+          pendingLink={pendingLink === true}
+          query={{ book, category, account, party, period, review, ids: idsQuery, link: undefined, q }}
+        />
       ) : null}
 
       {ids ? (
         <div className="flex items-center gap-2 text-sm">
-          <Badge variant="outline" className="font-normal">
-            {tr("selected.notice", { count: total })}
-          </Badge>
+          <StatusTag tone="primary">{tr("selected.notice", { count: total })}</StatusTag>
           <Link
             className="text-muted-foreground underline-offset-2 hover:underline"
             href="/dashboard/transactions"
@@ -389,11 +483,16 @@ export default async function TransactionsPage({
 
       {groups.length === 0 ? (
         <TableCard>
-          <EmptyState message={total === 0 ? tr("empty.noData") : tr("empty.noPageData")} />
+          <EmptyState
+            icon={ReceiptText}
+            message={total === 0 ? tr("empty.noData") : tr("empty.noPageData")}
+          />
         </TableCard>
       ) : (
         <TableCard>
-          <Table className="table-fixed">
+          {/* 其他欄固定寬加起來約 944px：不給最小寬度的話，筆電寬度下「說明」會被擠到剩一個字。
+              最小寬度＝固定欄＋說明至少 14rem，不夠寬就在卡片內左右捲動（設計系統：寬表格在卡片內捲動）。 */}
+          <Table className="table-fixed min-w-[1168px]">
             <TableHeader>
               <TableRow>
                 {COLUMNS.map((c) => (
@@ -412,12 +511,12 @@ export default async function TransactionsPage({
                   <TableRow className="hover:bg-transparent">
                     <TableCell
                       colSpan={COLUMNS.length}
-                      className="bg-muted/50 py-1.5 text-xs"
+                      className="h-8 bg-muted/30 py-1 text-xs text-muted-foreground"
                     >
-                      <span className="font-medium text-foreground">
+                      <span className="font-medium">
                         {tr("table.monthLabel", { year: g.year, month: g.month })}
                       </span>
-                      <span className="ml-2 text-muted-foreground">
+                      <span className="ml-2 text-subtle-foreground">
                         {tr("table.rowsCount", { count: g.rows.length })}
                       </span>
                     </TableCell>
@@ -432,6 +531,9 @@ export default async function TransactionsPage({
                       uncategorizedLabel={tr("table.uncategorized")}
                       needsReviewLabel={tr("table.needsReview")}
                       needsReviewHint={(source) => tr("table.needsReviewHint", { source })}
+                      pendingLink={pendingLinkIds.has(t.id)}
+                      pendingLinkLabel={tl("transactions.badge")}
+                      pendingLinkHint={tl("transactions.badgeHint")}
                       conversionLabel={(c) =>
                         c ? tr("type.conversion", c) : tr("type.conversionPlain")
                       }
@@ -458,7 +560,7 @@ export default async function TransactionsPage({
         totalPages={totalPages}
         total={total}
         basePath="/dashboard/transactions"
-        params={{ book, category, account, party, period, review, ids: idsQuery }}
+        params={{ book, category, account, party, period, review, ids: idsQuery, link: linkQuery, q }}
       />
     </>
   );

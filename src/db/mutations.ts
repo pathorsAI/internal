@@ -6,13 +6,28 @@ import { headers } from "next/headers";
 import { eq, and, isNull, inArray, desc, sql } from "drizzle-orm";
 import type { AnyPgColumn, PgTable } from "drizzle-orm/pg-core";
 import { getDb } from "./index";
-import { billingItemPaidById } from "./queries";
+import { billingItemPaidById, listBillingBoard, listContracts } from "./queries";
+import {
+  AllocationWriteError,
+  listEffectiveAllocations,
+  releaseLegacyMirror,
+  replaceTransactionAllocations,
+} from "./allocations";
+import {
+  isLegacyMirror,
+  parseTargetKey,
+  targetKey,
+  type AllocationInput,
+  type AllocationTarget,
+  type AllocationTargetType,
+} from "@/lib/payment-allocation";
 import {
   parties,
   employees,
   bankAccounts,
   accountReconciliations,
   transactions,
+  paymentAllocations,
   invoices,
   documents,
   categories,
@@ -25,9 +40,9 @@ import {
   contracts,
   billingItems,
   payrollItemTypes,
-  recurringExpenses,
 } from "./schema";
-import { oauthAccessToken, oauthConsent, member } from "./auth-schema";
+import { oauthAccessToken, oauthConsent, member, organization } from "./auth-schema";
+import { isAmountBasis, isTaxTreatment } from "@/lib/tax-treatment";
 import { uploadDocument } from "@/lib/storage";
 import { validateAvatarBytes } from "@/lib/party-avatar";
 import { removePartyAvatar, replacePartyAvatar } from "@/lib/party-avatar-store";
@@ -48,9 +63,16 @@ import { findAccountCurrencyMismatches } from "@/lib/account-currency";
 import { nationalIdColumns, resolvePayoutAccount, type PayoutPurpose } from "./employee-accounts";
 import { EmployeeAccountError } from "@/lib/employee-accounts";
 import { externalSingleLegSide, type SingleLegSide } from "@/lib/external-transfer";
-import { assertOrgRefs } from "@/lib/vendor-billing/guards";
 import { advancePayeeKind, pickAdvancePayee } from "@/lib/advance-payee";
 import { hasReimbursement } from "./advance-reimbursed";
+import {
+  insertTransaction,
+  updateTransactionLinked,
+  updateTransactionsPlainByIds,
+} from "@/lib/linking/write";
+import { resolvePartyForWrite } from "@/lib/linking/party";
+import { linkPatchFromForm } from "@/lib/linking/form-links";
+import { createProjectForContract, parseProjectChoice } from "./project-choice";
 
 export type ActionState = { ok: boolean; error?: string };
 
@@ -69,6 +91,70 @@ function num(v: FormDataEntryValue | null) {
 function optRefNum(v: FormDataEntryValue | null) {
   const s = str(v);
   return s === null || s === "none" ? null : Number(s);
+}
+
+// ---- 營業稅別（migrations/0040）----
+
+/** 表單上「沿用」那一項的值（Radix Select 不收空字串）。 */
+const TAX_INHERIT = "inherit";
+
+type TaxFormColumns = { taxTreatment?: string | null; amountBasis?: string | null };
+
+/**
+ * 合約／訂閱／請款項目表單的兩個稅別欄位。
+ * - 表單根本沒有這個欄位（例如綁了合約、只顯示「跟隨合約」）→ 不放進回傳，update 時不動它；
+ * - 空字串或 "inherit" → NULL（沿用合約或組織預設）；
+ * - 其他值必須合法，否則回 null 讓呼叫端擋下。
+ */
+function taxFormColumns(formData: FormData): TaxFormColumns | null {
+  const out: TaxFormColumns = {};
+  for (const [key, valid] of [
+    ["taxTreatment", isTaxTreatment],
+    ["amountBasis", isAmountBasis],
+  ] as const) {
+    if (!formData.has(key)) continue;
+    const v = str(formData.get(key));
+    if (v === null || v === TAX_INHERIT) out[key] = null;
+    else if (valid(v)) out[key] = v;
+    else return null;
+  }
+  return out;
+}
+
+/**
+ * 組織的營業稅別預設。只有擁有者／管理員能改；組織一律取 session 的，不吃表單傳來的 id。
+ */
+export async function updateOrgTaxSettings(
+  _prev: ActionState,
+  formData: FormData,
+): Promise<ActionState> {
+  const t = await getTranslations("errors");
+  const treatment = str(formData.get("taxTreatment"));
+  const basis = str(formData.get("amountBasis"));
+  if (!isTaxTreatment(treatment) || !isAmountBasis(basis)) {
+    return { ok: false, error: t("validation.taxSettingInvalid") };
+  }
+  try {
+    const { orgId, role } = await requireOrgWithRole();
+    if (!canManageOrg(role)) return { ok: false, error: t("forbidden.manageOrgSettings") };
+    await getDb()
+      .update(organization)
+      .set({ taxTreatment: treatment, amountBasis: basis })
+      .where(eq(organization.id, orgId));
+    await logWeb(orgId, "update", "organization", null, `tax_treatment=${treatment} amount_basis=${basis}`);
+    for (const path of [
+      "/dashboard/settings",
+      "/dashboard/contracts",
+      "/dashboard/subscriptions",
+      "/dashboard/billing",
+      "/dashboard/reports",
+    ]) {
+      revalidatePath(path);
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : t("failed.update") };
+  }
 }
 
 // ---- 外鍵歸屬驗證 ----
@@ -274,14 +360,20 @@ export async function createReconciliation(
   }
 }
 
-/** 名稱 → 交易對象 id（比對名稱 / 別名，只看未刪除的；查無就新建）。 */
+/**
+ * 交易表單的對象名稱 → id（比對名稱 / 別名，只看未刪除的；查無就新建）。
+ * 走連結層的 resolvePartyForWrite（mode "create"）：人明確打的名字照建，
+ * 跟既有對象很像的話相似候選會留在 PartyResolution.similar（待連結頁可合併）。
+ */
 async function getOrCreateParty(
   db: ReturnType<typeof getDb>,
   orgId: string,
   name: string,
   label: string,
 ): Promise<number> {
-  return (await resolveOrCreateParty(db, orgId, name, label)).id;
+  const r = await resolvePartyForWrite(db, orgId, name, label, "create");
+  if (r.partyId == null) throw new Error(`無法建立交易對象：${name}`);
+  return r.partyId;
 }
 
 /**
@@ -533,14 +625,19 @@ async function transactionLinkError(
   orgId: string,
   formData: FormData,
 ): Promise<string | null> {
+  const links = linkPatchFromForm(formData);
   return unownedRefError(db, orgId, [
-    [projects, [num(formData.get("projectId"))]],
-    [contracts, [num(formData.get("contractId"))]],
-    [subscriptions, [num(formData.get("subscriptionId"))]],
+    [projects, [links.projectId]],
+    [contracts, [links.contractId]],
+    [subscriptions, [links.subscriptionId]],
+    [billingItems, [links.billingItemId]],
   ]);
 }
 
-/** insert 與 update 共用的欄位（type 只在新增時寫入，所以不在這裡）。 */
+/**
+ * insert 與 update 共用的欄位（type 只在新增時寫入，所以不在這裡）。
+ * 連結欄位（專案 / 合約 / 訂閱 / 請款項）只帶表單上真的有的 —— 見 linkPatchFromForm。
+ */
 function transactionColumns(formData: FormData, header: TxnHeader, f: TxnFields) {
   return {
     txnDate: header.txnDate,
@@ -548,14 +645,14 @@ function transactionColumns(formData: FormData, header: TxnHeader, f: TxnFields)
     currency: header.currency,
     amountTwd: header.currency === "TWD" ? header.amount : null,
     description: str(formData.get("description")),
+    // 銀行備註與參考號（0049）：只有編輯表單有這兩格；新增表單沒有就不帶，不會把值清掉。
+    ...(formData.has("bankMemo") ? { bankMemo: str(formData.get("bankMemo")) } : {}),
+    ...(formData.has("bankRef") ? { bankRef: str(formData.get("bankRef")) } : {}),
     categoryId: f.categoryId,
     partyId: f.partyId,
     settleEmployeeId: f.settleEmployeeId,
     settlePartyId: f.settlePartyId,
-    projectId: num(formData.get("projectId")),
-    contractId: num(formData.get("contractId")),
-    subscriptionId: num(formData.get("subscriptionId")),
-    subscriptionPeriod: str(formData.get("subscriptionPeriod")),
+    ...linkPatchFromForm(formData),
     fromAccountId: f.fromAccountId,
     toAccountId: f.toAccountId,
     book: header.book,
@@ -613,14 +710,10 @@ export async function createTransaction(
     ]);
     if (currencyError) return { ok: false, error: currencyError };
 
-    const [inserted] = await db
-      .insert(transactions)
-      .values({
-        organizationId: orgId,
-        type: header.type,
-        ...transactionColumns(formData, header, f),
-      })
-      .returning({ id: transactions.id });
+    const { row: inserted } = await insertTransaction(
+      { db, orgId, source: "web" },
+      { organizationId: orgId, type: header.type, ...transactionColumns(formData, header, f) },
+    );
 
     await storeTransactionDocument(db, orgId, inserted.id, formData, header.billed);
 
@@ -801,9 +894,10 @@ export async function createReimbursement(
     const currencyError = await accountCurrencyError(db, orgId, advCurrency, [fromAccountId]);
     if (currencyError) return { ok: false, error: currencyError };
 
-    const [inserted] = await db
-      .insert(transactions)
-      .values({
+    // relatedToId 指向原代墊：連結層會讓撥款繼承代墊的專案與合約。
+    const { row: inserted } = await insertTransaction(
+      { db, orgId, source: "reimbursement" },
+      {
         organizationId: orgId,
         type: "reimbursement",
         txnDate: payDate,
@@ -818,8 +912,8 @@ export async function createReimbursement(
         book: "internal",
         relatedToId: advanceId,
         description: tRec("records.advanceSettled"),
-      })
-      .returning({ id: transactions.id });
+      },
+    );
 
     await logWeb(orgId, "create", "transaction", inserted.id, tRec("activity.advanceReimbursed"));
 
@@ -1220,10 +1314,7 @@ export async function deleteTransaction(id: number): Promise<ActionState> {
       .update(documents)
       .set({ deletedAt: new Date().toISOString() })
       .where(eq(documents.transactionId, id));
-    await db
-      .update(transactions)
-      .set({ deletedAt: new Date().toISOString() })
-      .where(and(eq(transactions.organizationId, orgId), eq(transactions.id, id)));
+    await updateTransactionsPlainByIds(db, orgId, [id], { deletedAt: new Date().toISOString() });
     await logWeb(orgId, "delete", "transaction", id);
     revalidatePath("/dashboard/transactions");
     revalidatePath("/dashboard/advances");
@@ -1343,15 +1434,16 @@ export async function updateTransaction(
     ]);
     if (currencyError) return { ok: false, error: currencyError };
 
-    await db
-      .update(transactions)
-      .set({
-        ...transactionColumns(formData, header, f),
-        // 自動匯入（Wise 同步）的列：有人在編輯時指定了分類，就算確認過了。
-        ...(f.categoryId === null ? {} : { needsReview: false }),
-        updatedAt: new Date().toISOString(),
-      })
-      .where(and(eq(transactions.organizationId, orgId), eq(transactions.id, id)));
+    // 收款分配（0043）：分配列若只是舊綁定的鏡像，先拿掉，讓這次改的合約／金額直接生效；
+    // 真正拆分過的分配不動（收齊判斷照分配列，跟這裡的合約欄位無關）。
+    if (owned.type === "income") await releaseLegacyMirror(db, orgId, id);
+
+    // 表單沒有的連結欄位（訂閱、期別、請款項）不在 patch 裡 → 連結層保留既有值。
+    await updateTransactionLinked({ db, orgId, source: "web" }, id, {
+      ...transactionColumns(formData, header, f),
+      // 自動匯入（Wise 同步）的列：有人在編輯時指定了分類，就算確認過了。
+      ...(f.categoryId === null ? {} : { needsReview: false }),
+    });
     // 編輯時若有補上憑證，新增一筆 documents
     await storeTransactionDocument(db, orgId, id, formData, header.billed);
     await logWeb(orgId, "update", "transaction", id);
@@ -1384,6 +1476,12 @@ function resolveExternalStatus(
   return externalRef ? "issued" : "pending";
 }
 
+const INVOICE_TAX_TREATMENTS = new Set(["taxable", "zero_rated", "exempt"]);
+
+function invoiceTaxTreatmentField(v: string | null): { taxTreatment?: string } {
+  return v && INVOICE_TAX_TREATMENTS.has(v) ? { taxTreatment: v } : {};
+}
+
 function invoiceValues(formData: FormData) {
   const direction = str(formData.get("direction")) ?? "received";
   // Simpany 的單號就是發票號碼，兩個欄位共用一個輸入框（任一有值即補齊另一個）。
@@ -1403,6 +1501,8 @@ function invoiceValues(formData: FormData) {
     amountNet: str(formData.get("amountNet")),
     tax: str(formData.get("tax")),
     amountGross: str(formData.get("amountGross")),
+    // 只有帶了這個欄位的表單（看板的開發票對話框）才寫；其他發票表單維持資料庫預設（應稅）。
+    ...invoiceTaxTreatmentField(str(formData.get("taxTreatment"))),
     currency: str(formData.get("currency")) ?? "TWD",
     status: str(formData.get("status")) ?? "valid",
     note: str(formData.get("note")),
@@ -1818,9 +1918,9 @@ export async function payEmployeeSalary(
     // 薪資固定以 TWD 記帳，所以發薪帳戶也必須是 TWD 帳戶。
     const currencyError = await accountCurrencyError(db, orgId, "TWD", [fromAccountId]);
     if (currencyError) return { ok: false, error: currencyError };
-    const [txn] = await db
-      .insert(transactions)
-      .values({
+    const { row: txn } = await insertTransaction(
+      { db, orgId, source: "payroll" },
+      {
         organizationId: orgId,
         type: "expense",
         txnDate: payDate,
@@ -1834,8 +1934,8 @@ export async function payEmployeeSalary(
         fromAccountId,
         book,
         billedToCompanyTaxId: false,
-      })
-      .returning({ id: transactions.id });
+      },
+    );
 
     const slipValues = {
       taxableTotal: String(taxable),
@@ -1899,10 +1999,7 @@ export async function deletePayslip(id: number): Promise<ActionState> {
     const deletedAt = new Date().toISOString();
     await db.update(payslips).set({ deletedAt }).where(eq(payslips.id, id));
     if (slip?.paidTransactionId) {
-      await db
-        .update(transactions)
-        .set({ deletedAt })
-        .where(and(eq(transactions.organizationId, orgId), eq(transactions.id, slip.paidTransactionId)));
+      await updateTransactionsPlainByIds(db, orgId, [slip.paidTransactionId], { deletedAt });
     }
     await logWeb(orgId, "delete", "payslip", id);
     revalidatePath("/dashboard/payroll");
@@ -2014,6 +2111,7 @@ function subscriptionValues(formData: FormData) {
     endDate: str(formData.get("endDate")),
     status: str(formData.get("status")) ?? "active",
     note: str(formData.get("note")),
+    tax: taxFormColumns(formData),
   };
 }
 
@@ -2031,6 +2129,7 @@ async function requiredSubscriptionFields(
   if (v.amount === null) return { error: t("required.amount") };
   if (!v.startDate) return { error: t("required.startDate") };
   if (!SUBSCRIPTION_STATUS.has(v.status)) return { error: t("validation.statusInvalid") };
+  if (v.tax === null) return { error: t("validation.taxSettingInvalid") };
   return { name: v.name, amount: v.amount, startDate: v.startDate };
 }
 
@@ -2050,6 +2149,7 @@ function subscriptionColumns(
     endDate: v.endDate,
     status: v.status,
     note: v.note,
+    ...v.tax,
   };
 }
 
@@ -2133,166 +2233,6 @@ export async function deleteSubscription(id: number): Promise<ActionState> {
   }
 }
 
-// ---- 固定支出（recurring_expenses）----
-// 寫入只給 owner / admin：這裡決定 Discord 頻道提醒「用哪個付款方式扣」，
-// 跟整合設定同一個層級。成員仍可在頁面上看。
-const RECURRING_SCHEDULE = new Set(["fixed", "usage"]);
-
-function recurringExpenseValues(formData: FormData) {
-  const expectedAmount = str(formData.get("expectedAmount"));
-  return {
-    name: str(formData.get("name")),
-    partyName: str(formData.get("partyName")),
-    matchPattern: str(formData.get("matchPattern")),
-    paymentMethodId: optRefNum(formData.get("paymentMethodId")),
-    schedule: str(formData.get("schedule")) ?? "fixed",
-    anchorDate: str(formData.get("anchorDate")),
-    intervalMonths: clampInt(num(formData.get("intervalMonths")), 1, 36, 1) ?? 1,
-    expectedAmount,
-    // 沒有預估金額時幣別沒有意義，不存（下拉一定會送一個預設值）。
-    currency: expectedAmount === null ? null : (str(formData.get("currency")) ?? "TWD"),
-    billingUrl: str(formData.get("billingUrl")),
-    isActive: str(formData.get("isActive")) !== "inactive",
-    note: str(formData.get("note")),
-  };
-}
-
-type RecurringExpenseValues = ReturnType<typeof recurringExpenseValues>;
-
-function isHttpUrl(v: string): boolean {
-  try {
-    const u = new URL(v);
-    return u.protocol === "https:" || u.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-
-/** 欄位驗證，過了就回傳收窄成 non-null 的名稱（同 requiredSubscriptionFields 的理由）。 */
-async function requiredRecurringExpenseFields(
-  v: RecurringExpenseValues,
-): Promise<{ name: string } | { error: string }> {
-  const t = await getTranslations("errors");
-  if (!v.name) return { error: t("required.name") };
-  if (!RECURRING_SCHEDULE.has(v.schedule)) return { error: t("validation.scheduleInvalid") };
-  if (v.schedule === "fixed" && !v.anchorDate) return { error: t("required.anchorDate") };
-  if (v.billingUrl !== null && !isHttpUrl(v.billingUrl)) return { error: t("validation.httpUrl") };
-  return { name: v.name };
-}
-
-function recurringExpenseColumns(v: RecurringExpenseValues, name: string, partyId: number | null) {
-  return {
-    name,
-    partyId,
-    matchPattern: v.matchPattern,
-    paymentMethodId: v.paymentMethodId,
-    schedule: v.schedule,
-    // usage 沒有扣款日；表單切回 usage 時把舊的日期清掉，免得畫面上留著沒作用的值。
-    anchorDate: v.schedule === "fixed" ? v.anchorDate : null,
-    intervalMonths: v.intervalMonths,
-    expectedAmount: v.expectedAmount,
-    currency: v.currency,
-    billingUrl: v.billingUrl,
-    isActive: v.isActive,
-    note: v.note,
-  };
-}
-
-async function requireRecurringExpenseManager(): Promise<{ orgId: string } | { error: string }> {
-  const { orgId, role } = await requireOrgWithRole();
-  if (!canManageOrg(role)) {
-    const t = await getTranslations("errors");
-    return { error: t("forbidden.manageRecurringExpenses") };
-  }
-  return { orgId };
-}
-
-/** 新增與編輯共用：驗欄位 → 驗外鍵歸屬 → 廠商名稱轉 id（查無就新建）。 */
-async function prepareRecurringExpense(
-  orgId: string,
-  formData: FormData,
-): Promise<{ columns: ReturnType<typeof recurringExpenseColumns>; partyCreated: boolean } | { error: string }> {
-  const v = recurringExpenseValues(formData);
-  const required = await requiredRecurringExpenseFields(v);
-  if ("error" in required) return required;
-  // 找不到（別的組織、已刪除）會丟 OrgRefError，訊息由呼叫端的 catch 回給表單。
-  await assertOrgRefs(orgId, { paymentMethod: [v.paymentMethodId] });
-  const party = await resolvePartyName(getDb(), orgId, v.partyName, "vendor");
-  return { columns: recurringExpenseColumns(v, required.name, party.id), partyCreated: party.created };
-}
-
-export async function createRecurringExpense(
-  _prev: ActionState,
-  formData: FormData,
-): Promise<ActionState> {
-  const t = await getTranslations("errors");
-  // 在 try 外面：未登入時 requireOrg() 會 redirect，那個例外不能被吞掉。
-  const me = await requireRecurringExpenseManager();
-  if ("error" in me) return { ok: false, error: me.error };
-  try {
-    const prepared = await prepareRecurringExpense(me.orgId, formData);
-    if ("error" in prepared) return { ok: false, error: prepared.error };
-    const [inserted] = await getDb()
-      .insert(recurringExpenses)
-      .values({ organizationId: me.orgId, ...prepared.columns })
-      .returning({ id: recurringExpenses.id });
-    await logWeb(me.orgId, "create", "recurring_expense", inserted.id, prepared.columns.name);
-    revalidatePath("/dashboard/recurring-expenses");
-    if (prepared.partyCreated) revalidatePath("/dashboard/parties");
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : t("failed.create") };
-  }
-}
-
-export async function updateRecurringExpense(
-  _prev: ActionState,
-  formData: FormData,
-): Promise<ActionState> {
-  const t = await getTranslations("errors");
-  const id = num(formData.get("id"));
-  if (!id) return { ok: false, error: t("required.id") };
-  const me = await requireRecurringExpenseManager();
-  if ("error" in me) return { ok: false, error: me.error };
-  try {
-    const prepared = await prepareRecurringExpense(me.orgId, formData);
-    if ("error" in prepared) return { ok: false, error: prepared.error };
-    await getDb()
-      .update(recurringExpenses)
-      .set({ ...prepared.columns, updatedAt: new Date().toISOString() })
-      .where(
-        and(
-          eq(recurringExpenses.organizationId, me.orgId),
-          eq(recurringExpenses.id, id),
-          isNull(recurringExpenses.deletedAt),
-        ),
-      );
-    await logWeb(me.orgId, "update", "recurring_expense", id, prepared.columns.name);
-    revalidatePath("/dashboard/recurring-expenses");
-    if (prepared.partyCreated) revalidatePath("/dashboard/parties");
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : t("failed.update") };
-  }
-}
-
-export async function deleteRecurringExpense(id: number): Promise<ActionState> {
-  const t = await getTranslations("errors");
-  const me = await requireRecurringExpenseManager();
-  if ("error" in me) return { ok: false, error: me.error };
-  try {
-    await getDb()
-      .update(recurringExpenses)
-      .set({ deletedAt: new Date().toISOString() })
-      .where(and(eq(recurringExpenses.organizationId, me.orgId), eq(recurringExpenses.id, id)));
-    await logWeb(me.orgId, "delete", "recurring_expense", id);
-    revalidatePath("/dashboard/recurring-expenses");
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : t("failed.delete") };
-  }
-}
-
 // ---- 合約 ----
 const CONTRACT_STATUS = new Set(["draft", "active", "completed", "cancelled"]);
 const CONTRACT_BILLING_PLAN = new Set(["single", "installments", "milestones", "subscription"]);
@@ -2329,6 +2269,7 @@ function contractValues(formData: FormData) {
     dueRule: dueRule && CONTRACT_DUE_RULE.has(dueRule) ? dueRule : "signed_date",
     dueDay: clampInt(num(formData.get("dueDay")), 1, 31, null),
     regenerateSchedule: formData.get("regenerateSchedule") != null,
+    tax: taxFormColumns(formData),
   };
 }
 
@@ -2453,6 +2394,7 @@ async function requiredContractFields(
   const t = await getTranslations("errors");
   if (!v.title) return { error: t("required.contractTitle") };
   if (!CONTRACT_STATUS.has(v.status)) return { error: t("validation.statusInvalid") };
+  if (v.tax === null) return { error: t("validation.taxSettingInvalid") };
   return { title: v.title };
 }
 
@@ -2477,7 +2419,40 @@ function contractColumns(v: ContractValues, customerPartyId: number, title: stri
     billingIntervalMonths: v.billingIntervalMonths,
     dueRule: v.dueRule,
     dueDay: v.dueDay,
+    ...v.tax,
   };
+}
+
+/**
+ * 合約表單的「歸屬專案」：把 projectChoice（新專案 / 不歸屬 / 既有專案 id）收斂進 v.projectId。
+ * 欄位沒送（舊呼叫端）就沿用 projectId 欄位。既有專案的歸屬驗證交給呼叫端的 unownedRefError。
+ *
+ * 換專案時，這張合約底下既有的請款項 / 訂閱不跟著改 —— 它們沒有自己的專案時，
+ * 專案損益會經由合約算進來（src/db/project-links.ts）。
+ */
+async function applyProjectChoice(formData: FormData, v: ContractValues): Promise<string | null> {
+  const choice = parseProjectChoice(formData.get("projectChoice"));
+  if (choice === null) return null;
+  if (choice.kind === "invalid") {
+    const t = await getTranslations("errors");
+    return t("notFound.referencedRecord");
+  }
+  v.projectId = choice.kind === "id" ? choice.id : null;
+  return null;
+}
+
+/** 選了「新專案（同合約名）」→ 客戶確定之後才建，名稱用合約名、客戶用合約的客戶。 */
+async function createChosenProject(
+  db: ReturnType<typeof getDb>,
+  orgId: string,
+  formData: FormData,
+  v: ContractValues,
+  contract: { title: string; customerPartyId: number },
+): Promise<boolean> {
+  if (parseProjectChoice(formData.get("projectChoice"))?.kind !== "new") return false;
+  v.projectId = await createProjectForContract(db, orgId, contract);
+  await logWeb(orgId, "create", "project", v.projectId, contract.title);
+  return true;
 }
 
 export async function createContract(
@@ -2491,11 +2466,17 @@ export async function createContract(
   try {
     const { orgId } = await requireOrg();
     const db = getDb();
+    const choiceError = await applyProjectChoice(formData, v);
+    if (choiceError) return { ok: false, error: choiceError };
     // projectId 也會被 expandContractSchedule 帶進 billing_items，一定要先驗。
     const refError = await unownedRefError(db, orgId, [[projects, [v.projectId]]]);
     if (refError) return { ok: false, error: refError };
     const customer = await requireCustomer(db, orgId, v.customerPartyName);
     if ("error" in customer) return { ok: false, error: customer.error };
+    await createChosenProject(db, orgId, formData, v, {
+      title: required.title,
+      customerPartyId: customer.id,
+    });
     const [inserted] = await db
       .insert(contracts)
       .values({ organizationId: orgId, ...contractColumns(v, customer.id, required.title) })
@@ -2504,6 +2485,7 @@ export async function createContract(
     // 新合約一定沒有既有排程，直接展開（展不出來就是 0 期，不是錯誤）。
     const created = await expandContractSchedule(db, orgId, inserted.id, customer.id, v, false);
     revalidatePath("/dashboard/contracts");
+    revalidatePath("/dashboard/projects");
     if (customer.created) revalidatePath("/dashboard/parties");
     if (created > 0) {
       revalidatePath("/dashboard/billing");
@@ -2528,10 +2510,16 @@ export async function updateContract(
   try {
     const { orgId } = await requireOrg();
     const db = getDb();
+    const choiceError = await applyProjectChoice(formData, v);
+    if (choiceError) return { ok: false, error: choiceError };
     const refError = await unownedRefError(db, orgId, [[projects, [v.projectId]]]);
     if (refError) return { ok: false, error: refError };
     const customer = await requireCustomer(db, orgId, v.customerPartyName);
     if ("error" in customer) return { ok: false, error: customer.error };
+    await createChosenProject(db, orgId, formData, v, {
+      title: required.title,
+      customerPartyId: customer.id,
+    });
     await db
       .update(contracts)
       .set(contractColumns(v, customer.id, required.title))
@@ -2547,6 +2535,7 @@ export async function updateContract(
       v.regenerateSchedule,
     );
     revalidatePath("/dashboard/contracts");
+    revalidatePath("/dashboard/projects");
     if (customer.created) revalidatePath("/dashboard/parties");
     if (changed > 0) {
       revalidatePath("/dashboard/billing");
@@ -2568,6 +2557,7 @@ export async function deleteContract(id: number): Promise<ActionState> {
       .where(and(eq(contracts.organizationId, orgId), eq(contracts.id, id)));
     await logWeb(orgId, "delete", "contract", id);
     revalidatePath("/dashboard/contracts");
+    revalidatePath("/dashboard/projects");
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : t("failed.delete") };
@@ -2581,7 +2571,8 @@ const BILLING_ITEM_STATUS = new Set(["scheduled", "billed", "paid", "cancelled"]
 function billingItemValues(formData: FormData) {
   return {
     customerPartyName: str(formData.get("customerPartyName")),
-    contractId: num(formData.get("contractId")),
+    // 「不綁定」選項送 "none"（Radix Select 不收空字串）
+    contractId: optRefNum(formData.get("contractId")),
     projectId: num(formData.get("projectId")),
     title: str(formData.get("title")),
     amount: str(formData.get("amount")),
@@ -2593,6 +2584,7 @@ function billingItemValues(formData: FormData) {
     needsInvoice: formData.get("needsInvoice") != null,
     status: str(formData.get("status")) ?? "scheduled",
     note: str(formData.get("note")),
+    tax: taxFormColumns(formData),
   };
 }
 
@@ -2646,6 +2638,7 @@ export async function createBillingItem(
   if (!v.title) return { ok: false, error: t("required.itemTitle") };
   if (!v.amount) return { ok: false, error: t("required.amount") };
   if (!BILLING_ITEM_STATUS.has(v.status)) return { ok: false, error: t("validation.statusInvalid") };
+  if (v.tax === null) return { ok: false, error: t("validation.taxSettingInvalid") };
   try {
     const { orgId } = await requireOrg();
     const refError = await unownedRefError(getDb(), orgId, [
@@ -2672,6 +2665,7 @@ export async function createBillingItem(
         needsInvoice: v.needsInvoice,
         status: v.status,
         note: v.note,
+        ...v.tax,
       })
       .returning({ id: billingItems.id });
     await logWeb(orgId, "create", "billing_item", inserted.id, v.title ?? undefined);
@@ -2695,6 +2689,7 @@ export async function updateBillingItem(
   if (!v.title) return { ok: false, error: t("required.itemTitle") };
   if (!v.amount) return { ok: false, error: t("required.amount") };
   if (!BILLING_ITEM_STATUS.has(v.status)) return { ok: false, error: t("validation.statusInvalid") };
+  if (v.tax === null) return { ok: false, error: t("validation.taxSettingInvalid") };
   try {
     const { orgId } = await requireOrg();
     const refError = await unownedRefError(getDb(), orgId, [
@@ -2720,6 +2715,7 @@ export async function updateBillingItem(
         needsInvoice: v.needsInvoice,
         status: v.status,
         note: v.note,
+        ...v.tax,
       })
       .where(and(eq(billingItems.organizationId, orgId), eq(billingItems.id, id)));
     await logWeb(orgId, "update", "billing_item", id, v.title ?? undefined);
@@ -2856,8 +2852,12 @@ export type PaymentCandidate = {
   amount: number;
   currency: string;
   partyName: string | null;
-  /** 與該期應收金額差多少（0 = 完全吻合） */
+  /** 與該期應收金額差多少（0 = 完全吻合）；已經分配過一部分的交易拿「還沒分配的」去比 */
   gap: number;
+  /** 這筆已經分配出去的金額（收款分配，0043）；0 = 還沒分配 */
+  allocated: number;
+  /** 已經拆分給多個應收：不能再用「就是這筆」整筆綁，要走「分配收款」 */
+  split: boolean;
 };
 
 /** 看板「登記收款」的候選交易：還沒綁到任何請款來源的收入。 */
@@ -2885,6 +2885,10 @@ export async function suggestPaymentMatches(input: {
       currency: transactions.currency,
       partyId: transactions.partyId,
       partyName: parties.name,
+      contractId: transactions.contractId,
+      subscriptionId: transactions.subscriptionId,
+      subscriptionPeriod: transactions.subscriptionPeriod,
+      billingItemId: transactions.billingItemId,
     })
     .from(transactions)
     .leftJoin(parties, eq(parties.id, transactions.partyId))
@@ -2894,34 +2898,178 @@ export async function suggestPaymentMatches(input: {
         eq(transactions.type, "income"),
         eq(transactions.currency, input.currency),
         isNull(transactions.deletedAt),
-        isNull(transactions.billingItemId),
-        isNull(transactions.subscriptionId),
+        // 兩種：(1) 還沒綁請款項目／訂閱期別（只綁合約的也算；只分配給合約的也不算綁走）；
+        // (2) 已經分配過、但還有沒分出去的錢。
+        sql`(
+          (${transactions.billingItemId} is null and ${transactions.subscriptionId} is null
+            and not exists (select 1 from ${paymentAllocations} a
+              where a.transaction_id = ${transactions.id} and a.target_type <> 'contract')
+            and (select count(*) from ${paymentAllocations} a where a.transaction_id = ${transactions.id}) <= 1)
+          or (exists (select 1 from ${paymentAllocations} a where a.transaction_id = ${transactions.id})
+            and (select sum(a.amount) from ${paymentAllocations} a
+              where a.transaction_id = ${transactions.id}) < ${transactions.amount})
+        )`,
       ),
     )
     .orderBy(desc(transactions.txnDate))
     .limit(200);
 
+  const allocRows =
+    rows.length === 0
+      ? []
+      : await getDb()
+          .select()
+          .from(paymentAllocations)
+          .where(
+            and(
+              eq(paymentAllocations.organizationId, orgId),
+              inArray(
+                paymentAllocations.transactionId,
+                rows.map((r) => r.id),
+              ),
+            ),
+          );
+  const byTxn = new Map<number, AllocationInput[]>();
+  for (const a of allocRows) {
+    const list = byTxn.get(a.transactionId) ?? [];
+    list.push(allocationInputOfRow(a));
+    byTxn.set(a.transactionId, list);
+  }
+  const shaped = rows.map((r) => {
+    const allocs = byTxn.get(r.id) ?? [];
+    const amount = Number(r.amount);
+    const split =
+      allocs.length > 0 &&
+      !isLegacyMirror(
+        {
+          amount,
+          contractId: r.contractId,
+          subscriptionId: r.subscriptionId,
+          subscriptionPeriod: r.subscriptionPeriod,
+          billingItemId: r.billingItemId,
+        },
+        allocs,
+      );
+    const allocated = split ? Math.round(allocs.reduce((s, a) => s + a.amount, 0) * 100) / 100 : 0;
+    return { ...r, amount, allocated, split, open: Math.round((amount - allocated) * 100) / 100 };
+  });
+
   const samePartyRank = (partyId: number | null) =>
     input.customerPartyId != null && partyId === input.customerPartyId ? 0 : 1;
 
-  return rows
-    .slice()
+  return shaped
     .sort(
       (a, b) =>
         samePartyRank(a.partyId) - samePartyRank(b.partyId) ||
-        Math.abs(Number(a.amount) - input.expected) -
-          Math.abs(Number(b.amount) - input.expected),
+        Math.abs(a.open - input.expected) - Math.abs(b.open - input.expected),
     )
     .slice(0, PAYMENT_MATCH_LIMIT)
     .map((r) => ({
       id: r.id,
       txnDate: r.txnDate,
       description: r.description,
-      amount: Number(r.amount),
+      amount: r.amount,
       currency: r.currency,
       partyName: r.partyName,
-      gap: Math.abs(Number(r.amount) - input.expected),
+      gap: Math.round(Math.abs(r.open - input.expected) * 100) / 100,
+      allocated: r.allocated,
+      split: r.split,
     }));
+}
+
+function allocationInputOfRow(a: typeof paymentAllocations.$inferSelect): AllocationInput {
+  let target: AllocationTarget;
+  if (a.targetType === "subscription_period") {
+    target = { type: "subscription_period", subscriptionId: a.subscriptionId ?? 0, period: a.subscriptionPeriod ?? "" };
+  } else if (a.targetType === "billing_item") {
+    target = { type: "billing_item", billingItemId: a.billingItemId ?? 0 };
+  } else {
+    target = { type: "contract", contractId: a.contractId ?? 0 };
+  }
+  return { target, amount: Number(a.amount), fee: Number(a.fee), note: a.note };
+}
+
+type PaymentLinkCtx = { db: ReturnType<typeof getDb>; orgId: string; source: "billing_board" };
+
+/**
+ * linkPaymentToBillingRow 的請款項分支（key `bi:<id>`）。從主函式抽出來降低
+ * cognitive complexity（Sonar S3776），行為不變。
+ */
+async function linkPaymentToBillingItem(
+  ctx: PaymentLinkCtx,
+  rowKey: string,
+  txn: { partyId: number | null },
+  transactionId: number,
+): Promise<ActionState> {
+  const t = await getTranslations("errors");
+  const tRec = await getTranslations("lib");
+  const { db, orgId } = ctx;
+  const itemId = Number(rowKey.slice(3));
+  if (!Number.isFinite(itemId)) return { ok: false, error: t("validation.invalidItemCode") };
+  const [item] = await db
+    .select({ id: billingItems.id, customerPartyId: billingItems.customerPartyId })
+    .from(billingItems)
+    .where(
+      and(
+        eq(billingItems.organizationId, orgId),
+        eq(billingItems.id, itemId),
+        isNull(billingItems.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!item) return { ok: false, error: t("notFound.billingItem") };
+
+  // 合約、專案由連結層從請款項繼承（交易上已經有值的不覆蓋，人填的優先）；
+  // 請款項的 paid_on 也由連結層補上。對象還空著就用請款項的客戶。
+  await updateTransactionLinked(ctx, transactionId, {
+    billingItemId: itemId,
+    ...(txn.partyId == null ? { partyId: item.customerPartyId } : {}),
+  });
+  await logWeb(orgId, "update", "billing_item", itemId, tRec("activity.paymentMatched", { id: transactionId }));
+  return { ok: true };
+}
+
+/**
+ * linkPaymentToBillingRow 的訂閱期別分支（key `sub:<subscriptionId>:<periodStart>`）。
+ * 同樣是為了 Sonar S3776 抽出來的，行為不變。
+ */
+async function linkPaymentToSubscriptionPeriod(
+  ctx: PaymentLinkCtx,
+  rowKey: string,
+  txn: { partyId: number | null },
+  transactionId: number,
+): Promise<ActionState> {
+  const t = await getTranslations("errors");
+  const tRec = await getTranslations("lib");
+  const { db, orgId } = ctx;
+  const [, rawId, periodStart] = rowKey.split(":");
+  const subscriptionId = Number(rawId);
+  if (!Number.isFinite(subscriptionId) || !periodStart) {
+    return { ok: false, error: t("validation.invalidPeriodCode") };
+  }
+  const [sub] = await db
+    .select({ customerPartyId: subscriptions.customerPartyId })
+    .from(subscriptions)
+    .where(
+      and(eq(subscriptions.organizationId, orgId), eq(subscriptions.id, subscriptionId)),
+    )
+    .limit(1);
+  if (!sub) return { ok: false, error: t("notFound.subscription") };
+  // 訂閱的合約與專案由連結層繼承（以前只補專案、漏了合約）。
+  await updateTransactionLinked(ctx, transactionId, {
+    subscriptionId,
+    subscriptionPeriod: periodStart,
+    ...(txn.partyId == null ? { partyId: sub.customerPartyId } : {}),
+  });
+  await logWeb(
+    orgId,
+    "update",
+    "subscription",
+    subscriptionId,
+    tRec("activity.paymentMatchedPeriod", { period: periodStart, id: transactionId }),
+  );
+  revalidatePath("/dashboard/subscriptions");
+  return { ok: true };
 }
 
 /**
@@ -2935,12 +3083,11 @@ export async function linkPaymentToBillingRow(
   transactionId: number,
 ): Promise<ActionState> {
   const t = await getTranslations("errors");
-  const tRec = await getTranslations("lib");
   try {
     const { orgId } = await requireOrg();
     const db = getDb();
     const [txn] = await db
-      .select({ id: transactions.id, txnDate: transactions.txnDate })
+      .select({ id: transactions.id, partyId: transactions.partyId })
       .from(transactions)
       .where(
         and(
@@ -2951,86 +3098,18 @@ export async function linkPaymentToBillingRow(
       )
       .limit(1);
     if (!txn) return { ok: false, error: t("notFound.transaction") };
-
-    if (rowKey.startsWith("bi:")) {
-      const itemId = Number(rowKey.slice(3));
-      if (!Number.isFinite(itemId)) return { ok: false, error: t("validation.invalidItemCode") };
-      const [item] = await db
-        .select({
-          id: billingItems.id,
-          contractId: billingItems.contractId,
-          projectId: billingItems.projectId,
-          customerPartyId: billingItems.customerPartyId,
-        })
-        .from(billingItems)
-        .where(
-          and(
-            eq(billingItems.organizationId, orgId),
-            eq(billingItems.id, itemId),
-            isNull(billingItems.deletedAt),
-          ),
-        )
-        .limit(1);
-      if (!item) return { ok: false, error: t("notFound.billingItem") };
-
-      // 交易上還沒填的關聯順手補上（已經有值的不覆蓋，人填的優先）。
-      await db
-        .update(transactions)
-        .set({
-          billingItemId: itemId,
-          partyId: sql`coalesce(${transactions.partyId}, ${item.customerPartyId})`,
-          contractId: sql`coalesce(${transactions.contractId}, ${item.contractId})`,
-          projectId: sql`coalesce(${transactions.projectId}, ${item.projectId})`,
-        })
-        .where(and(eq(transactions.organizationId, orgId), eq(transactions.id, transactionId)));
-      await db
-        .update(billingItems)
-        .set({ paidOn: txn.txnDate })
-        .where(
-          and(
-            eq(billingItems.organizationId, orgId),
-            eq(billingItems.id, itemId),
-            isNull(billingItems.paidOn),
-          ),
-        );
-      await logWeb(orgId, "update", "billing_item", itemId, tRec("activity.paymentMatched", { id: transactionId }));
-    } else if (rowKey.startsWith("sub:")) {
-      const [, rawId, periodStart] = rowKey.split(":");
-      const subscriptionId = Number(rawId);
-      if (!Number.isFinite(subscriptionId) || !periodStart) {
-        return { ok: false, error: t("validation.invalidPeriodCode") };
-      }
-      const [sub] = await db
-        .select({
-          customerPartyId: subscriptions.customerPartyId,
-          projectId: subscriptions.projectId,
-        })
-        .from(subscriptions)
-        .where(
-          and(eq(subscriptions.organizationId, orgId), eq(subscriptions.id, subscriptionId)),
-        )
-        .limit(1);
-      if (!sub) return { ok: false, error: t("notFound.subscription") };
-      await db
-        .update(transactions)
-        .set({
-          subscriptionId,
-          subscriptionPeriod: periodStart,
-          partyId: sql`coalesce(${transactions.partyId}, ${sub.customerPartyId})`,
-          projectId: sql`coalesce(${transactions.projectId}, ${sub.projectId})`,
-        })
-        .where(and(eq(transactions.organizationId, orgId), eq(transactions.id, transactionId)));
-      await logWeb(
-        orgId,
-        "update",
-        "subscription",
-        subscriptionId,
-        tRec("activity.paymentMatchedPeriod", { period: periodStart, id: transactionId }),
-      );
-      revalidatePath("/dashboard/subscriptions");
-    } else {
-      return { ok: false, error: t("validation.unrecognizedItem") };
+    // 收款分配（0043）：舊綁定的鏡像先拿掉，下面寫的綁定欄位才會生效；真的拆分過的就不能整筆綁。
+    if ((await releaseLegacyMirror(db, orgId, transactionId)) > 0) {
+      const tA = await getTranslations("allocations");
+      return { ok: false, error: tA("error.splitTransaction") };
     }
+    const ctx = { db, orgId, source: "billing_board" as const };
+
+    let res: ActionState;
+    if (rowKey.startsWith("bi:")) res = await linkPaymentToBillingItem(ctx, rowKey, txn, transactionId);
+    else if (rowKey.startsWith("sub:")) res = await linkPaymentToSubscriptionPeriod(ctx, rowKey, txn, transactionId);
+    else res = { ok: false, error: t("validation.unrecognizedItem") };
+    if (!res.ok) return res;
 
     revalidateBilling();
     revalidatePath("/dashboard/transactions");
@@ -3038,6 +3117,260 @@ export async function linkPaymentToBillingRow(
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : t("failed.match") };
+  }
+}
+
+// ---- 收款分配（migrations/0043）：一筆入帳分給多個應收、吸收手續費 ----
+
+/** Sheet 上一列分配（目標用 targetKey：`sub:<id>:<period>`／`bi:<id>`／`c:<id>`）。 */
+export type AllocationLineInput = { key: string; amount: number; fee: number; note?: string | null };
+
+/** 可以分配的應收。outstanding 不算這筆交易自己已經分給它的（編輯時才看得出還差多少）。 */
+export type AllocationTargetOption = {
+  key: string;
+  kind: AllocationTargetType;
+  label: string;
+  customerName: string | null;
+  /** 跟這筆交易同一個客戶 */
+  sameCustomer: boolean;
+  /** 含稅應收 − 其他交易已收；合約金額未定為 null */
+  outstanding: number | null;
+  /** 這筆交易目前就分給它 */
+  current: boolean;
+};
+
+export type AllocationEditorData = {
+  txn: {
+    id: number;
+    txnDate: string;
+    description: string | null;
+    amount: number;
+    currency: string;
+    partyName: string | null;
+  };
+  /** 目前的有效分配；沒有分配列時是舊綁定退回的那一列（儲存後就變成分配列） */
+  lines: AllocationLineInput[];
+  /** 目前是不是真的有分配列（false＝照舊的單一綁定在算） */
+  hasStoredAllocations: boolean;
+  targets: AllocationTargetOption[];
+};
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/** 算可選應收時共用的脈絡：這筆交易的幣別、客戶、自己已經分出去的、目前分給哪些目標。 */
+type TargetContext = {
+  currency: string;
+  partyId: number | null;
+  own: Map<string, number>;
+  currentKeys: Set<string>;
+};
+
+function effectiveLines(effective: Awaited<ReturnType<typeof listEffectiveAllocations>>): AllocationLineInput[] {
+  const lines: AllocationLineInput[] = [];
+  for (const r of effective) {
+    const key = effectiveRowKey(r);
+    if (key) lines.push({ key, amount: r.amount, fee: r.fee, note: r.note });
+  }
+  return lines;
+}
+
+/** 請款看板上同幣別、還沒收齊（或目前就分給它）的請款項目與訂閱期別。 */
+function boardTargets(
+  board: Awaited<ReturnType<typeof listBillingBoard>>,
+  ctx: TargetContext,
+): AllocationTargetOption[] {
+  const out: AllocationTargetOption[] = [];
+  for (const r of board) {
+    if (r.currency.trim() !== ctx.currency) continue;
+    const outstanding = round2(r.expected - r.paid + (ctx.own.get(r.key) ?? 0));
+    if (outstanding <= 0 && !ctx.currentKeys.has(r.key)) continue;
+    out.push({
+      key: r.key,
+      kind: r.source === "billing_item" ? "billing_item" : "subscription_period",
+      label: r.title,
+      customerName: r.customerName,
+      sameCustomer: ctx.partyId != null && r.customerPartyId === ctx.partyId,
+      outstanding,
+      current: ctx.currentKeys.has(r.key),
+    });
+  }
+  return out;
+}
+
+/** 合約還開著嗎：金額未定時看狀態，有金額就看還差多少。 */
+function contractIsOpen(outstanding: number | null, status: string): boolean {
+  if (outstanding == null) return status === "active" || status === "draft";
+  return outstanding > 0;
+}
+
+/** 同幣別、沒取消、還開著（或目前就分給它）的合約。 */
+function contractTargets(
+  contractRows: Awaited<ReturnType<typeof listContracts>>,
+  ctx: TargetContext,
+): AllocationTargetOption[] {
+  const out: AllocationTargetOption[] = [];
+  for (const c of contractRows) {
+    if (c.currency.trim() !== ctx.currency || c.status === "cancelled") continue;
+    const key = `c:${c.id}`;
+    const outstanding = c.remaining == null ? null : round2(c.remaining + (ctx.own.get(key) ?? 0));
+    if (!contractIsOpen(outstanding, c.status) && !ctx.currentKeys.has(key)) continue;
+    out.push({
+      key,
+      kind: "contract",
+      label: c.title,
+      customerName: c.customerName,
+      sameCustomer: ctx.partyId != null && c.customerPartyId === ctx.partyId,
+      outstanding,
+      current: ctx.currentKeys.has(key),
+    });
+  }
+  return out;
+}
+
+/** 目前分給的在前，再來同客戶，然後依客戶名、標題排。 */
+function compareTargets(a: AllocationTargetOption, b: AllocationTargetOption): number {
+  return (
+    Number(b.current) - Number(a.current) ||
+    Number(b.sameCustomer) - Number(a.sameCustomer) ||
+    (a.customerName ?? "").localeCompare(b.customerName ?? "") ||
+    a.label.localeCompare(b.label)
+  );
+}
+
+/** 打開「分配收款」Sheet 時載入：交易、目前的分配、可以選的應收（同客戶在前）。 */
+export async function loadAllocationEditor(
+  transactionId: number,
+): Promise<{ ok: true; data: AllocationEditorData } | { ok: false; error: string }> {
+  const t = await getTranslations("allocations");
+  try {
+    const { orgId } = await requireOrg();
+    const db = getDb();
+    const [txn] = await db
+      .select({
+        id: transactions.id,
+        type: transactions.type,
+        txnDate: transactions.txnDate,
+        description: transactions.description,
+        amount: transactions.amount,
+        currency: transactions.currency,
+        partyId: transactions.partyId,
+        partyName: parties.name,
+      })
+      .from(transactions)
+      .leftJoin(parties, eq(parties.id, transactions.partyId))
+      .where(
+        and(
+          eq(transactions.organizationId, orgId),
+          eq(transactions.id, transactionId),
+          isNull(transactions.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!txn) return { ok: false, error: t("error.transactionNotFound") };
+    if (txn.type !== "income") return { ok: false, error: t("error.notIncome") };
+    const currency = txn.currency.trim();
+
+    const [effective, board, contractRows] = await Promise.all([
+      listEffectiveAllocations(orgId, { transactionId }, db),
+      listBillingBoard(orgId, { includeAllHistory: true }),
+      listContracts(orgId),
+    ]);
+
+    const lines = effectiveLines(effective);
+    // 這筆交易自己已經分給各目標的（含手續費）：算「還差多少」時要加回去。
+    const ctx: TargetContext = {
+      currency,
+      partyId: txn.partyId,
+      own: new Map(lines.map((l) => [l.key, round2(l.amount + l.fee)])),
+      currentKeys: new Set(lines.map((l) => l.key)),
+    };
+    const targets = [...boardTargets(board, ctx), ...contractTargets(contractRows, ctx)];
+    targets.sort(compareTargets);
+
+    return {
+      ok: true,
+      data: {
+        txn: {
+          id: txn.id,
+          txnDate: txn.txnDate,
+          description: txn.description,
+          amount: Number(txn.amount),
+          currency,
+          partyName: txn.partyName,
+        },
+        lines,
+        hasStoredAllocations: effective.some((r) => r.source === "allocation"),
+        targets,
+      },
+    };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : t("sheet.loadFailed") };
+  }
+}
+
+function effectiveRowKey(r: {
+  targetType: AllocationTargetType;
+  subscriptionId: number | null;
+  subscriptionPeriod: string | null;
+  billingItemId: number | null;
+  contractId: number | null;
+}): string | null {
+  if (r.targetType === "subscription_period" && r.subscriptionId != null && r.subscriptionPeriod) {
+    return targetKey({ type: "subscription_period", subscriptionId: r.subscriptionId, period: r.subscriptionPeriod });
+  }
+  if (r.targetType === "billing_item" && r.billingItemId != null) {
+    return targetKey({ type: "billing_item", billingItemId: r.billingItemId });
+  }
+  if (r.targetType === "contract" && r.contractId != null) {
+    return targetKey({ type: "contract", contractId: r.contractId });
+  }
+  return null;
+}
+
+/**
+ * 整組替換一筆 income 交易的收款分配（org 內）。空陣列＝清除，退回舊的單一綁定。
+ * 檢查與寫入都在 src/db/allocations.ts 的 replaceTransactionAllocations（MCP 共用）。
+ */
+export async function setTransactionAllocations(
+  transactionId: number,
+  allocations: AllocationLineInput[],
+): Promise<ActionState> {
+  const t = await getTranslations("allocations");
+  const tRec = await getTranslations("lib");
+  try {
+    const { orgId, userId } = await requireOrg();
+    const inputs: AllocationInput[] = [];
+    for (let i = 0; i < allocations.length; i++) {
+      const a = allocations[i];
+      const target = parseTargetKey(a.key);
+      if (!target) return { ok: false, error: t("error.invalidTarget", { line: i + 1 }) };
+      inputs.push({ target, amount: Number(a.amount), fee: Number(a.fee ?? 0), note: a.note ?? null });
+    }
+    const stored = await replaceTransactionAllocations(orgId, transactionId, inputs, userId);
+    const fee = round2(stored.reduce((s, a) => s + a.fee, 0));
+    await logWeb(
+      orgId,
+      "update",
+      "transaction",
+      transactionId,
+      stored.length === 0
+        ? tRec("activity.paymentAllocationCleared")
+        : tRec("activity.paymentAllocated", { count: stored.length, fee: fee.toFixed(2) }),
+    );
+    revalidateBilling();
+    revalidatePath("/dashboard/transactions");
+    revalidatePath("/dashboard/subscriptions");
+    revalidatePath("/dashboard/reports");
+    revalidatePath("/dashboard");
+    await syncCalendarBestEffort(orgId);
+    return { ok: true };
+  } catch (e) {
+    if (e instanceof AllocationWriteError) {
+      return { ok: false, error: t(`error.${e.code}`, { line: (e.index ?? 0) + 1 }) };
+    }
+    return { ok: false, error: e instanceof Error ? e.message : t("toast.saveFailed") };
   }
 }
 

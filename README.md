@@ -7,12 +7,18 @@
   <img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg">
 </p>
 
+<p align="center">
+  <b>English</b> · <a href="README.zh-TW.md">繁體中文</a>
+</p>
+
 <h1 align="center">Internal</h1>
 
 <p align="center">
   <b>Self-hosted bookkeeping &amp; client-finance management for small companies.</b><br/>
   One deployment serves many organizations, with every row scoped by <code>organization_id</code>.
 </p>
+
+<!-- intro-video -->
 
 ---
 
@@ -43,7 +49,8 @@ sidebar. The codebase, docs and configuration are English.
 
 ## What it looks like
 
-> Screenshots are from a demo organization — the company, clients and figures are all made up.
+> Screenshots are from a demo organization (`scripts/seed-demo-org.ts`) — the company, clients and
+> figures are all made up. They show the Traditional Chinese UI; switch to English from the sidebar.
 
 There is also a [landing page](https://pathorsai.github.io/internal/) that walks through the
 same ideas — it is [`docs/index.html`](docs/index.html), published with GitHub Pages.
@@ -101,7 +108,8 @@ same ideas — it is [`docs/index.html`](docs/index.html), published with GitHub
 - **Reports** — receivables ageing, VAT periods, contract coverage, cost and project P&L.
 - **Documents** — file uploads to object storage (e.g. receipts attached to transactions).
 - **MCP** — the ledger is also exposed as an MCP server, so an AI agent can query and record
-  against it. See [`docs/mcp.md`](docs/mcp.md).
+  against it. See [`docs/mcp.md`](docs/mcp.md). The same tools are a REST API (`/api/v1`,
+  organization API keys, OpenAPI). See [`docs/api.md`](docs/api.md).
 - **Bilingual UI** — English and Traditional Chinese, switched per user without
   reloading or changing URLs. See [Internationalization](#internationalization).
 - **Auth** — Google OAuth, enterprise SSO (any OIDC provider, routed by email domain) and
@@ -188,8 +196,26 @@ only. See [`docs/sso.md`](docs/sso.md).
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth credentials (sign-in **and** the optional Google Calendar integration) |
 | `RESEND_API_KEY` | Resend API key for sign-up confirmation and password reset emails. Required in production; in dev a missing key prints the emails to the console |
 | `RESEND_FROM` | Optional sender, default `Pathors Internal <noreply@pathors.com>` |
+| `USAGE_TRACKING` | Optional: `off` stops recording feature usage (see below). Default on |
 
 See [`.env.example`](.env.example) for the full template.
+
+### Feature usage tracking
+
+Internal records which features people use, so owners and admins can find pages and tools
+nobody needs (Settings › Feature usage). Everything stays in **your own database** (the
+`usage_events` table); nothing is sent to a third-party analytics service and nothing runs in
+the browser.
+
+- **Recorded:** for each dashboard page load, the organization, the user, the route *pattern*
+  (`/dashboard/ai/[id]`, never the real id) and the time. For each MCP, REST API, in-app AI or
+  chat-bot tool call (reads included), the organization, the user, the channel, the tool name,
+  whether it succeeded and how long it took.
+- **Not recorded:** query strings, page content, tool arguments, tool results, IP addresses or
+  user agents.
+- The same person reloading the same page within 30 seconds counts once. Rows older than 180 days
+  are deleted by the daily cron.
+- Set `USAGE_TRACKING=off` to stop recording. Details: [`docs/usage-tracking.md`](docs/usage-tracking.md).
 
 ---
 

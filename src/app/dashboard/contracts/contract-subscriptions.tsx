@@ -1,13 +1,14 @@
 import Link from "next/link";
 import { getTranslations } from "next-intl/server";
-import { Badge } from "@/components/ui/badge";
+import { StatusTag } from "@/components/ds/status-dot";
 import { formatCurrency } from "@/lib/format";
 import type { ContractSubscription } from "@/db/queries";
+import { TaxBreakdown } from "@/components/tax-breakdown";
 
-const statusVariant: Record<string, "default" | "secondary" | "outline"> = {
-  active: "default",
-  paused: "secondary",
-  ended: "outline",
+const statusTone: Record<string, "neutral" | "primary" | "warning"> = {
+  active: "primary",
+  paused: "warning",
+  ended: "neutral",
 };
 
 function intervalLabel(
@@ -47,13 +48,15 @@ export async function ContractSubscriptions({
               >
                 {s.name}
               </Link>
+              {/* 每期客戶實際要付的含稅金額 */}
               <div className="text-xs text-muted-foreground tabular-nums">
-                {formatCurrency(s.amount, s.currency)} · {intervalLabel(t, s.intervalMonths)}
+                {formatCurrency(s.gross, s.currency)} · {intervalLabel(t, s.intervalMonths)}
               </div>
+              <TaxBreakdown net={s.net} tax={s.tax} />
             </div>
-            <Badge variant={statusVariant[s.status] ?? "outline"}>
+            <StatusTag tone={statusTone[s.status] ?? "neutral"}>
               {statusLabels[s.status] ?? s.status}
-            </Badge>
+            </StatusTag>
           </li>
         ))}
       </ul>

@@ -10,6 +10,7 @@ import {
 } from "@/db/schema";
 import { matchParty, type PartyCandidate } from "@/lib/party-aliases";
 import { listBillingBoard } from "@/db/queries";
+import { updateTransactionsPlain } from "@/lib/linking/write";
 import {
   getSimpanyClient,
   type SimpanyClient,
@@ -395,16 +396,13 @@ export async function applyInvoiceLinks(
   }
   const txnIds = (links.transactionIds ?? []).filter((n) => Number.isFinite(n));
   if (txnIds.length) {
-    await db
-      .update(transactions)
-      .set({ invoiceId })
-      .where(
-        and(
-          eq(transactions.organizationId, orgId),
-          inArray(transactions.id, txnIds),
-          isNull(transactions.invoiceId),
-        ),
-      );
+    // 只掛發票，跟連結無關 → plain 更新（組織條件由 updateTransactionsPlain 補上）
+    await updateTransactionsPlain(
+      db,
+      orgId,
+      and(inArray(transactions.id, txnIds), isNull(transactions.invoiceId)),
+      { invoiceId },
+    );
   }
   if (links.billingItemId != null && invoiceDate) {
     await db
@@ -505,11 +503,9 @@ export async function clearLinksForVoidedInvoice(
       };
     }
   }
-  const unlinked = await db
-    .update(transactions)
-    .set({ invoiceId: null })
-    .where(and(eq(transactions.organizationId, orgId), eq(transactions.invoiceId, invoiceId)))
-    .returning({ id: transactions.id });
+  const unlinked = await updateTransactionsPlain(db, orgId, eq(transactions.invoiceId, invoiceId), {
+    invoiceId: null,
+  });
   out.unlinkedTransactionIds = unlinked.map((r) => r.id);
   return out;
 }
@@ -550,6 +546,8 @@ type CandidatePools = {
     contractId: number | null;
     title: string;
     amount: string;
+    /** 含稅應收（看板的 expected）；發票總額是含稅的，比這個才對得上未稅基準的請款項目 */
+    gross: number | null;
     currency: string;
     anchor: string | null;
   }[];
@@ -640,6 +638,11 @@ async function loadCandidatePools(orgId: string, from: string, to: string): Prom
       takenBilling.add(`sub:${t.subscriptionId}:${t.subscriptionPeriod}`);
     }
   }
+  const grossByItem = new Map(
+    board
+      .filter((r) => r.source === "billing_item" && r.billingItemId != null)
+      .map((r) => [r.billingItemId as number, r.expected]),
+  );
   return {
     txns,
     items: items.map((it) => ({
@@ -648,6 +651,7 @@ async function loadCandidatePools(orgId: string, from: string, to: string): Prom
       contractId: it.contractId,
       title: it.title,
       amount: it.amount,
+      gross: grossByItem.get(it.id) ?? null,
       currency: it.currency,
       anchor: it.billedOn ?? it.dueDate ?? it.paidOn,
     })),
@@ -695,7 +699,7 @@ function findCandidates(
       if (
         it.customerPartyId === inv.partyId &&
         it.currency === "TWD" &&
-        sameMoney(it.amount, inv.gross) &&
+        (sameMoney(it.gross, inv.gross) || sameMoney(it.amount, inv.gross)) &&
         withinWindow(it.anchor, inv.invoiceDate) &&
         !pools.takenBilling.has(`billing_item:${it.id}`)
       ) {

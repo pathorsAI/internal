@@ -1,4 +1,4 @@
-import { pgTable, check, bigint, text, boolean, char, numeric, timestamp, date, unique, integer, foreignKey, index, uniqueIndex, jsonb, smallint } from "drizzle-orm/pg-core"
+import { pgTable, check, bigint, text, boolean, char, numeric, timestamp, date, unique, integer, foreignKey, index, uniqueIndex, jsonb, smallint, primaryKey } from "drizzle-orm/pg-core"
 import { sql } from "drizzle-orm"
 
 
@@ -11,6 +11,8 @@ export const categories = pgTable("categories", {
 	name: text().notNull(),
 	kind: text().notNull(),
 	isActive: boolean("is_active").default(true).notNull(),
+	// 總帳科目（migrations/0044）。NULL = 用國家模組的預設對應（src/lib/ledger/jurisdictions）。
+	glAccountId: bigint("gl_account_id", { mode: "number" }),
 }, () => [
 	check("chk_category_kind", sql`kind = ANY (ARRAY['income'::text, 'cogs'::text, 'expense'::text, 'non_operating'::text, 'transfer'::text, 'equity'::text])`),
 ]);
@@ -26,6 +28,10 @@ export const bankAccounts = pgTable("bank_accounts", {
 	openingBalance: numeric("opening_balance", { precision: 18, scale:  2 }).default('0').notNull(),
 	isActive: boolean("is_active").default(true).notNull(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	// 總帳（migrations/0044）。glAccountId NULL = 模組預設對應；ledgerScope = 'management' 的帳戶
+	// 只進管理帳，政府帳上這側一律沖股東往來（docs/general-ledger.md）。
+	glAccountId: bigint("gl_account_id", { mode: "number" }),
+	ledgerScope: text("ledger_scope").default('government').notNull(),
 });
 
 export const invoices = pgTable("invoices", {
@@ -340,7 +346,18 @@ export const transactions = pgTable("transactions", {
 	externalRef: text("external_ref"),
 	externalMeta: jsonb("external_meta").$type<Record<string, unknown>>(),
 	needsReview: boolean("needs_review").default(false).notNull(),
+	// 待連結（migrations/0041，src/lib/linking）：跟 needsReview（分類待確認）分開。
+	// link_suggested / link_ambiguous / link_amount_mismatch / party_similar / link_skipped；NULL = 不用人看。
+	reviewReason: text("review_reason"),
+	linkCandidates: jsonb("link_candidates").$type<Record<string, unknown>>(),
+	// 這筆支出屬於哪個廠商計費帳戶（固定支出）。FK 在 DB 端（migrations/0041）。
+	vendorBillingAccountId: bigint("vendor_billing_account_id", { mode: "number" }),
+	// 銀行自己的備註原文與交易參考號（migrations/0049）。bankMemo 跟 description（人寫的摘要）分開，
+	// 匯入／AI 只補空的，不覆蓋。對帳單匯入見 src/lib/bank-import。
+	bankMemo: text("bank_memo"),
+	bankRef: text("bank_ref"),
 }, (table) => [
+	index("idx_txn_bank_ref").on(table.organizationId, table.bankRef).where(sql`bank_ref IS NOT NULL`),
 	uniqueIndex("uq_txn_external_ref").on(table.organizationId, table.externalSource, table.externalRef).where(sql`external_ref IS NOT NULL`),
 	index("idx_txn_needs_review").on(table.organizationId).where(sql`needs_review AND deleted_at IS NULL`),
 	index("idx_txn_settle_to").using("btree", table.settleToAccountId.asc().nullsLast().op("int8_ops")),
@@ -404,6 +421,8 @@ export const transactions = pgTable("transactions", {
 	check("chk_txn_type", sql`type = ANY (ARRAY['expense'::text, 'income'::text, 'advance'::text, 'reimbursement'::text, 'transfer'::text])`),
 	check("chk_txn_settle_one", sql`settle_employee_id IS NULL OR settle_party_id IS NULL`),
 	check("chk_txn_external_ref_source", sql`external_ref IS NULL OR external_source IS NOT NULL`),
+	check("chk_txn_review_reason", sql`review_reason IS NULL OR review_reason = ANY (ARRAY['link_suggested'::text, 'link_ambiguous'::text, 'link_amount_mismatch'::text, 'party_similar'::text, 'link_skipped'::text])`),
+	index("idx_txn_review_reason").on(table.organizationId).where(sql`review_reason IS NOT NULL AND review_reason <> 'link_skipped' AND deleted_at IS NULL`),
 ]);
 
 export const accountReconciliations = pgTable("account_reconciliations", {
@@ -443,6 +462,10 @@ export const documents = pgTable("documents", {
 	// 其他發票主動通知會計師的時間（null = 尚未通知）
 	accountantNotifiedAt: timestamp("accountant_notified_at", { withTimezone: true, mode: 'string' }),
 	uploadedAt: timestamp("uploaded_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	// 誰、從哪個入口上傳（migrations/0042）。聊天收到的檔案先是 transaction_id／invoice_id 都 NULL 的
+	// 「收件匣」列，按確認才掛上交易（src/db/chat.ts attachInboxDocuments）。FK 在 DB 端。
+	uploadedBy: text("uploaded_by"),
+	source: text(),
 }, (table) => [
 	index("idx_doc_txn").using("btree", table.transactionId.asc().nullsLast().op("int8_ops")),
 	index("idx_doc_invoice").using("btree", table.invoiceId.asc().nullsLast().op("int8_ops")),
@@ -459,6 +482,8 @@ export const documents = pgTable("documents", {
 	unique("documents_r2_key_key").on(table.r2Key),
 	check("chk_doc_type", sql`doc_type = ANY (ARRAY['receipt'::text, 'invoice'::text, 'vat_return_401'::text, 'withholding'::text, 'payroll'::text, 'contract'::text, 'other'::text])`),
 	check("chk_doc_invoice_kind", sql`invoice_kind IS NULL OR invoice_kind = ANY (ARRAY['electronic'::text, 'paper'::text])`),
+	check("chk_doc_source", sql`source IS NULL OR source = ANY (ARRAY['web'::text, 'line'::text, 'whatsapp'::text, 'mcp'::text])`),
+	index("idx_doc_inbox").on(table.organizationId, table.uploadedAt).where(sql`transaction_id IS NULL AND invoice_id IS NULL AND deleted_at IS NULL`),
 ]);
 
 // ---- 客戶營運（專案 / 訂閱 / 合約）----
@@ -499,6 +524,9 @@ export const subscriptions = pgTable("subscriptions", {
 	endDate: date("end_date"),
 	status: text().default('active').notNull(),
 	note: text(),
+	// 營業稅別（migrations/0040）：NULL = 沿用（綁合約跟合約、否則組織預設），見 src/lib/tax-treatment.ts
+	taxTreatment: text("tax_treatment"),
+	amountBasis: text("amount_basis"),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 }, (table) => [
 	foreignKey({
@@ -571,6 +599,9 @@ export const contracts = pgTable("contracts", {
 	/** 各期百分比，逗號分隔（例 '30,40,30'）；NULL = 平均分攤 */
 	installmentSplit: text("installment_split"),
 	billingIntervalMonths: integer("billing_interval_months").default(1).notNull(),
+	// 營業稅別（migrations/0040）：NULL = 沿用（綁合約跟合約、否則組織預設），見 src/lib/tax-treatment.ts
+	taxTreatment: text("tax_treatment"),
+	amountBasis: text("amount_basis"),
 	dueRule: text("due_rule").default('signed_date').notNull(),
 	/** day_of_month 為第幾個日曆日；business_day_of_month 為第幾個工作日 */
 	dueDay: integer("due_day"),
@@ -618,6 +649,9 @@ export const billingItems = pgTable("billing_items", {
 	needsInvoice: boolean("needs_invoice").default(true).notNull(),
 	status: text().default('scheduled').notNull(),
 	note: text(),
+	// 營業稅別（migrations/0040）：NULL = 沿用（綁合約跟合約、否則組織預設），見 src/lib/tax-treatment.ts
+	taxTreatment: text("tax_treatment"),
+	amountBasis: text("amount_basis"),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
 }, (table) => [
@@ -643,6 +677,54 @@ export const billingItems = pgTable("billing_items", {
 	check("chk_billing_item_status", sql`status = ANY (ARRAY['scheduled'::text, 'billed'::text, 'paid'::text, 'cancelled'::text])`),
 ]);
 
+// ---- 收款分配（migrations/0043）：一筆入帳分給多個應收，並記下吸收的手續費／匯差。
+// 一列 = 這筆入帳分給某一個應收（訂閱期別／請款項目／合約）的金額；fee 不是錢，是「同意少收」。
+// 有分配列的交易只看分配列，沒有的退回舊的單一綁定欄位（規則見 src/lib/payment-allocation.ts）。
+// organization / user 的 FK 在 DB 端，這裡不宣告（auth-schema 另檔，避免循環 import）。
+export const paymentAllocations = pgTable("payment_allocations", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "payment_allocations_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id").notNull(),
+	transactionId: bigint("transaction_id", { mode: "number" }).notNull(),
+	targetType: text("target_type").notNull(),
+	subscriptionId: bigint("subscription_id", { mode: "number" }),
+	subscriptionPeriod: date("subscription_period"),
+	billingItemId: bigint("billing_item_id", { mode: "number" }),
+	contractId: bigint("contract_id", { mode: "number" }),
+	amount: numeric({ precision: 18, scale: 2 }).notNull(),
+	fee: numeric({ precision: 18, scale: 2 }).default('0').notNull(),
+	note: text(),
+	createdByUserId: text("created_by_user_id"),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	index("idx_allocation_txn").using("btree", table.transactionId.asc().nullsLast().op("int8_ops")),
+	index("idx_allocation_sub").using("btree", table.subscriptionId.asc().nullsLast().op("int8_ops"), table.subscriptionPeriod.asc().nullsLast().op("date_ops")).where(sql`subscription_id IS NOT NULL`),
+	index("idx_allocation_item").using("btree", table.billingItemId.asc().nullsLast().op("int8_ops")).where(sql`billing_item_id IS NOT NULL`),
+	index("idx_allocation_contract").using("btree", table.contractId.asc().nullsLast().op("int8_ops")).where(sql`contract_id IS NOT NULL`),
+	index("idx_allocation_org").using("btree", table.organizationId.asc().nullsLast().op("text_ops")),
+	foreignKey({
+			columns: [table.transactionId],
+			foreignColumns: [transactions.id],
+			name: "payment_allocations_transaction_id_fkey"
+		}).onDelete("cascade"),
+	foreignKey({
+			columns: [table.subscriptionId],
+			foreignColumns: [subscriptions.id],
+			name: "payment_allocations_subscription_id_fkey"
+		}).onDelete("cascade"),
+	foreignKey({
+			columns: [table.billingItemId],
+			foreignColumns: [billingItems.id],
+			name: "payment_allocations_billing_item_id_fkey"
+		}).onDelete("cascade"),
+	foreignKey({
+			columns: [table.contractId],
+			foreignColumns: [contracts.id],
+			name: "payment_allocations_contract_id_fkey"
+		}).onDelete("cascade"),
+	check("chk_allocation_target", sql`(target_type = 'subscription_period' AND subscription_id IS NOT NULL AND subscription_period IS NOT NULL AND billing_item_id IS NULL AND contract_id IS NULL) OR (target_type = 'billing_item' AND billing_item_id IS NOT NULL AND subscription_id IS NULL AND subscription_period IS NULL AND contract_id IS NULL) OR (target_type = 'contract' AND contract_id IS NOT NULL AND subscription_id IS NULL AND subscription_period IS NULL AND billing_item_id IS NULL)`),
+	check("chk_allocation_amounts", sql`amount >= 0 AND fee >= 0 AND amount + fee > 0`),
+]);
+
 // ---- 操作紀錄（audit log）：org 內誰對哪個 entity 做了 create/update/delete，
 // web 與 OAuth MCP 都記錄，用來追查亂紀錄 / 亂刪除。----
 export const activityLog = pgTable("activity_log", {
@@ -657,10 +739,59 @@ export const activityLog = pgTable("activity_log", {
 	entityId: bigint("entity_id", { mode: "number" }),
 	summary: text(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	// 復原（migrations/0045）：操作前後的資料（敏感欄位已遮罩）、對到的 entity_changes 區間、
+	// 工具名稱、以及「這筆是復原哪一筆」。FK 在 DB 端，這裡不宣告（避免自我參照的型別循環）。
+	before: jsonb(),
+	after: jsonb(),
+	changeId: bigint("change_id", { mode: "number" }),
+	firstChangeId: bigint("first_change_id", { mode: "number" }),
+	toolName: text("tool_name"),
+	undoOf: bigint("undo_of", { mode: "number" }),
 }, (table) => [
+	index("idx_activity_change").on(table.changeId).where(sql`change_id IS NOT NULL`),
+	index("idx_activity_undo_of").on(table.undoOf).where(sql`undo_of IS NOT NULL`),
 	index("idx_activity_org_time").using("btree", table.organizationId.asc().nullsLast(), table.createdAt.desc()),
-	check("chk_activity_channel", sql`channel = ANY (ARRAY['web'::text, 'mcp'::text, 'system'::text])`),
+	check("chk_activity_channel", sql`channel = ANY (ARRAY['web'::text, 'mcp'::text, 'system'::text, 'ai'::text, 'api'::text, 'line'::text, 'whatsapp'::text])`),
 	check("chk_activity_action", sql`action = ANY (ARRAY['create'::text, 'update'::text, 'delete'::text, 'read'::text])`),
+]);
+
+// ---- 資料列變動紀錄（migrations/0045）：trigger record_entity_change() 寫，app 只讀。
+// before / after 是完整的 to_jsonb(OLD / NEW)（含密文欄位），只給復原用，畫面不直接顯示。----
+export const entityChanges = pgTable("entity_changes", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "entity_changes_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id"),
+	tableName: text("table_name").notNull(),
+	rowId: bigint("row_id", { mode: "number" }).notNull(),
+	op: text().notNull(),
+	before: jsonb(),
+	after: jsonb(),
+	changedAt: timestamp("changed_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	txid: bigint({ mode: "number" }).notNull(),
+}, (table) => [
+	index("idx_entity_changes_row").on(table.tableName, table.rowId, table.id),
+	index("idx_entity_changes_org").on(table.organizationId, table.id),
+	check("chk_entity_change_op", sql`op = ANY (ARRAY['insert'::text, 'update'::text, 'delete'::text])`),
+]);
+
+// ---- 功能使用紀錄（migrations/0047，docs/usage-tracking.md）。
+// 頁面載入與工具呼叫的用量統計，跟稽核用的 activity_log 分開；保留 180 天。----
+export const usageEvents = pgTable("usage_events", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "usage_events_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id"),
+	userId: text("user_id"),
+	kind: text().notNull(),
+	channel: text().notNull(),
+	feature: text().notNull(),
+	ok: boolean(),
+	durationMs: integer("duration_ms"),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	index("idx_usage_org_time").using("btree", table.organizationId.asc().nullsLast(), table.createdAt.desc()),
+	index("idx_usage_user_time").using("btree", table.userId.asc().nullsLast(), table.createdAt.desc()),
+	index("idx_usage_time").using("btree", table.createdAt.asc()),
+	check("chk_usage_kind", sql`kind = ANY (ARRAY['page'::text, 'tool'::text])`),
+	check("chk_usage_channel", sql`channel = ANY (ARRAY['web'::text, 'mcp'::text, 'api'::text, 'ai'::text, 'line'::text, 'whatsapp'::text])`),
+	check("chk_usage_feature_len", sql`char_length(feature) <= 200`),
 ]);
 
 // ---- Google 日曆同步（migrations/0018）。
@@ -892,7 +1023,18 @@ export const vendorBillingAccounts = pgTable("vendor_billing_accounts", {
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
+	// 固定支出（migrations/0041，原本的 recurring_expenses）：一個廠商計費帳戶就是一筆固定支出。
+	// schedule NULL = 不提醒；fixed = 依 anchorDate 每 intervalMonths 個月；usage = 用量計費每月扣。
+	schedule: text(),
+	anchorDate: date("anchor_date"),
+	intervalMonths: integer("interval_months").default(1).notNull(),
+	expectedAmount: numeric("expected_amount", { precision: 18, scale: 2 }),
+	currency: char({ length: 3 }),
+	billingUrl: text("billing_url"),
 }, (table) => [
+	check("chk_vendor_billing_account_schedule", sql`schedule IS NULL OR schedule = ANY (ARRAY['fixed'::text, 'usage'::text])`),
+	check("chk_vendor_billing_account_anchor", sql`schedule IS DISTINCT FROM 'fixed' OR anchor_date IS NOT NULL`),
+	check("chk_vendor_billing_account_interval", sql`interval_months >= 1 AND interval_months <= 36`),
 	index("idx_vendor_billing_account_org").using("btree", table.organizationId.asc().nullsLast().op("text_ops")).where(sql`deleted_at IS NULL`),
 	index("idx_vendor_billing_account_payment_method").using("btree", table.paymentMethodId.asc().nullsLast().op("int8_ops")).where(sql`payment_method_id IS NOT NULL`),
 	index("idx_vendor_billing_account_party").using("btree", table.partyId.asc().nullsLast().op("int8_ops")).where(sql`party_id IS NOT NULL`),
@@ -993,13 +1135,23 @@ export const vendorCostLines = pgTable("vendor_cost_lines", {
 	resourceExternalId: text("resource_external_id").default('').notNull(),
 	resourceName: text("resource_name"),
 	service: text().default('').notNull(),
+	// GCP SKU 說明、GKE cluster（migrations/0048）；Azure 與舊列為 ''
+	sku: text().default('').notNull(),
+	cluster: text().default('').notNull(),
+	// 原價 = 未扣任何 credits 的 cost；NULL（0048 前的舊列、Azure）視同 grossAmount
+	listAmount: numeric("list_amount", { precision: 18, scale: 4 }),
+	// 淨額 = grossAmount + promotionCredit（migrations/0037）
 	amount: numeric({ precision: 18, scale: 4 }).notNull(),
+	// 沒有抵用點數時要付的錢；NULL（0037 前的舊程式寫入）視同 amount
+	grossAmount: numeric("gross_amount", { precision: 18, scale: 4 }),
+	// GCP PROMOTION credits 加總（負數），Azure 為 0
+	promotionCredit: numeric("promotion_credit", { precision: 18, scale: 4 }).default('0').notNull(),
 	currency: char({ length: 3 }).notNull(),
 	source: text().notNull(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 }, (table) => [
-	unique("uq_vendor_cost_line").on(table.billingAccountId, table.month, table.resourceExternalId, table.service, table.source),
+	unique("uq_vendor_cost_line").on(table.billingAccountId, table.month, table.resourceExternalId, table.service, table.sku, table.cluster, table.source),
 	index("idx_vendor_cost_line_org_month").using("btree", table.organizationId.asc().nullsLast().op("text_ops"), table.month.asc().nullsLast().op("date_ops")),
 	foreignKey({
 			columns: [table.billingAccountId],
@@ -1011,8 +1163,10 @@ export const vendorCostLines = pgTable("vendor_cost_lines", {
 	check("chk_vendor_cost_line_currency", sql`currency ~ '^[A-Z]{3}$'::text`),
 ]);
 
-// ---- 固定支出（migrations/0032，src/lib/recurring-expenses.ts）。公司定期付給廠商的費用，
-// Discord 扣款提醒與每月回顧的來源。交易不綁這張表：靠 match_pattern 比對對象名稱 / 說明。----
+// ---- @deprecated 固定支出的舊表（migrations/0032）。0039 已把資料搬到 vendor_billing_accounts
+// （一個廠商計費帳戶 = 一筆固定支出，排程欄位在帳戶上），下一支 migration 會 DROP 這張表。
+// 表還在，所以定義先留著；app 程式不要再讀寫它 —— 唯一的例外是 src/lib/party-merge-deps.ts 的
+// REPOINTS（合併對象時，表還在就要一起改指，免得外鍵擋住刪除來源對象）。----
 export const recurringExpenses = pgTable("recurring_expenses", {
 	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "recurring_expenses_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
 	organizationId: text("organization_id").notNull(),
@@ -1056,9 +1210,392 @@ export const notificationDeliveries = pgTable("notification_deliveries", {
 	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "notification_deliveries_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
 	organizationId: text("organization_id").notNull(),
 	channel: text().notNull(),
-	// reminder:<recurringExpenseId>:<chargeDate>、recap:<YYYY-MM>
+	// reminder:vba:<vendorBillingAccountId>:<chargeDate>、recap:<YYYY-MM>（0039 之前的提醒是 reminder:<recurringExpenseId>:<chargeDate>）
 	dedupeKey: text("dedupe_key").notNull(),
 	sentAt: timestamp("sent_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 }, (table) => [
 	unique("uq_notification_delivery").on(table.organizationId, table.channel, table.dedupeKey),
+]);
+
+// ---- 站內 AI 助理的對話（migrations/0036，src/db/ai.ts）。綁組織 + 使用者，只有本人看得到。----
+export const aiConversations = pgTable("ai_conversations", {
+	id: text().primaryKey(),
+	organizationId: text("organization_id").notNull(),
+	userId: text("user_id").notNull(),
+	title: text().default('').notNull(),
+	// 這段對話已載入的工具組（src/lib/ai/tool-groups.ts）
+	toolGroups: text("tool_groups").array().default(sql`'{}'::text[]`).notNull(),
+	// 從哪個入口開的對話（migrations/0042）：web | line | whatsapp
+	channel: text().default('web').notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	index("idx_ai_conversations_owner").using("btree", table.organizationId.asc().nullsLast(), table.userId.asc().nullsLast(), table.updatedAt.desc()),
+	check("chk_ai_conversations_channel", sql`channel = ANY (ARRAY['web'::text, 'line'::text, 'whatsapp'::text])`),
+]);
+
+export const aiMessages = pgTable("ai_messages", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "ai_messages_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	conversationId: text("conversation_id").notNull(),
+	role: text().notNull(),
+	content: text(),
+	// assistant 列：[{ id, name, arguments }]
+	toolCalls: jsonb("tool_calls"),
+	toolCallId: text("tool_call_id"),
+	toolName: text("tool_name"),
+	status: text(),
+	inputTokens: integer("input_tokens"),
+	outputTokens: integer("output_tokens"),
+	// user 訊息附的檔案（migrations/0042）：[{ documentId, fileName, contentType }]
+	attachments: jsonb(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	index("idx_ai_messages_conversation").using("btree", table.conversationId.asc().nullsLast(), table.id.asc().nullsLast()),
+	foreignKey({
+			columns: [table.conversationId],
+			foreignColumns: [aiConversations.id],
+			name: "ai_messages_conversation_id_fkey"
+		}).onDelete("cascade"),
+	check("chk_ai_messages_role", sql`role = ANY (ARRAY['user'::text, 'assistant'::text, 'tool'::text])`),
+	check("chk_ai_messages_status", sql`(status IS NULL) OR (status = ANY (ARRAY['ok'::text, 'error'::text, 'pending'::text, 'cancelled'::text]))`),
+]);
+
+// ---- 組織層級的 API key（migrations/0038，src/lib/api-keys.ts）。只存 SHA-256，明文只顯示一次。----
+export const apiKeys = pgTable("api_keys", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "api_keys_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id").notNull(),
+	createdByUserId: text("created_by_user_id").notNull(),
+	name: text().notNull(),
+	prefix: text().notNull(),
+	keyHash: text("key_hash").notNull().unique(),
+	scope: text().default('read').notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	expiresAt: timestamp("expires_at", { withTimezone: true, mode: 'string' }),
+	lastUsedAt: timestamp("last_used_at", { withTimezone: true, mode: 'string' }),
+	revokedAt: timestamp("revoked_at", { withTimezone: true, mode: 'string' }),
+	revokedByUserId: text("revoked_by_user_id"),
+}, (table) => [
+	index("idx_api_keys_org").using("btree", table.organizationId.asc().nullsLast(), table.createdAt.desc()),
+	check("chk_api_keys_scope", sql`scope = ANY (ARRAY['read'::text, 'write'::text])`),
+]);
+
+// ---- LINE／WhatsApp bot（migrations/0042，src/db/chat.ts）。"user" / organization 的 FK 在 DB 端
+// （better-auth 的表在 auth-schema.ts，這裡不跨檔宣告）。----
+
+// 聊天平台帳號 ↔ internal 使用者。busy_until 是「同一人同時只跑一題」的鎖。
+export const chatIdentities = pgTable("chat_identities", {
+	id: text().primaryKey(),
+	provider: text().notNull(),
+	externalId: text("external_id").notNull(),
+	userId: text("user_id").notNull(),
+	activeOrgId: text("active_org_id"),
+	displayName: text("display_name"),
+	busyUntil: timestamp("busy_until", { withTimezone: true, mode: 'string' }),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	lastSeenAt: timestamp("last_seen_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	unique("uq_chat_identities_external").on(table.provider, table.externalId),
+	unique("uq_chat_identities_user").on(table.provider, table.userId),
+	check("chk_chat_identities_provider", sql`provider = ANY (ARRAY['line'::text, 'whatsapp'::text])`),
+]);
+
+// 網頁產生的綁定碼：只存 sha256(code)，10 分鐘過期、用一次。
+export const chatLinkCodes = pgTable("chat_link_codes", {
+	codeHash: text("code_hash").primaryKey(),
+	userId: text("user_id").notNull(),
+	orgId: text("org_id").notNull(),
+	provider: text().notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	expiresAt: timestamp("expires_at", { withTimezone: true, mode: 'string' }).notNull(),
+	usedAt: timestamp("used_at", { withTimezone: true, mode: 'string' }),
+}, (table) => [
+	index("idx_chat_link_codes_user").on(table.userId, table.provider),
+	check("chk_chat_link_codes_provider", sql`provider = ANY (ARRAY['line'::text, 'whatsapp'::text])`),
+]);
+
+// webhook 去重，保留 7 天。
+export const chatInboundEvents = pgTable("chat_inbound_events", {
+	provider: text().notNull(),
+	eventId: text("event_id").notNull(),
+	receivedAt: timestamp("received_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	primaryKey({ columns: [table.provider, table.eventId], name: "chat_inbound_events_pkey" }),
+	index("idx_chat_inbound_events_received").on(table.receivedAt),
+]);
+
+// 送到聊天裡的確認卡；按鈕 payload 只帶 c:<id>:<action>。
+export const chatCards = pgTable("chat_cards", {
+	id: text().primaryKey(),
+	identityId: text("identity_id").notNull(),
+	conversationId: text("conversation_id").notNull(),
+	toolCallIds: text("tool_call_ids").array().notNull(),
+	status: text().default('open').notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	expiresAt: timestamp("expires_at", { withTimezone: true, mode: 'string' }).notNull(),
+}, (table) => [
+	index("idx_chat_cards_open").on(table.identityId, table.status, table.expiresAt),
+	foreignKey({
+			columns: [table.identityId],
+			foreignColumns: [chatIdentities.id],
+			name: "chat_cards_identity_id_fkey"
+		}).onDelete("cascade"),
+	foreignKey({
+			columns: [table.conversationId],
+			foreignColumns: [aiConversations.id],
+			name: "chat_cards_conversation_id_fkey"
+		}).onDelete("cascade"),
+	check("chk_chat_cards_status", sql`status = ANY (ARRAY['open'::text, 'done'::text, 'expired'::text])`),
+]);
+
+// 訊息暫存：安靜幾秒才把這些合成一題送給 AI。
+export const chatBuffer = pgTable("chat_buffer", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "chat_buffer_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	identityId: text("identity_id").notNull(),
+	provider: text().notNull(),
+	externalMessageId: text("external_message_id"),
+	kind: text().notNull(),
+	text: text(),
+	documentId: bigint("document_id", { mode: "number" }),
+	quotedExternalId: text("quoted_external_id"),
+	receivedAt: timestamp("received_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	consumedAt: timestamp("consumed_at", { withTimezone: true, mode: 'string' }),
+}, (table) => [
+	index("idx_chat_buffer_pending").on(table.identityId, table.receivedAt).where(sql`consumed_at IS NULL`),
+	foreignKey({
+			columns: [table.identityId],
+			foreignColumns: [chatIdentities.id],
+			name: "chat_buffer_identity_id_fkey"
+		}).onDelete("cascade"),
+	foreignKey({
+			columns: [table.documentId],
+			foreignColumns: [documents.id],
+			name: "chat_buffer_document_id_fkey"
+		}).onDelete("set null"),
+	check("chk_chat_buffer_provider", sql`provider = ANY (ARRAY['line'::text, 'whatsapp'::text])`),
+	check("chk_chat_buffer_kind", sql`kind = ANY (ARRAY['text'::text, 'media'::text, 'button'::text])`),
+]);
+
+// 平台訊息 id ↔ 對話／訊息／檔案／確認卡，解析「回覆某一則」用。保留 90 天。
+export const chatMessageRefs = pgTable("chat_message_refs", {
+	provider: text().notNull(),
+	externalMessageId: text("external_message_id").notNull(),
+	identityId: text("identity_id").notNull(),
+	conversationId: text("conversation_id"),
+	direction: text().notNull(),
+	aiMessageId: bigint("ai_message_id", { mode: "number" }),
+	documentId: bigint("document_id", { mode: "number" }),
+	cardId: text("card_id"),
+	snippet: text(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	primaryKey({ columns: [table.provider, table.externalMessageId], name: "chat_message_refs_pkey" }),
+	index("idx_chat_message_refs_created").on(table.createdAt),
+	foreignKey({
+			columns: [table.identityId],
+			foreignColumns: [chatIdentities.id],
+			name: "chat_message_refs_identity_id_fkey"
+		}).onDelete("cascade"),
+	foreignKey({
+			columns: [table.conversationId],
+			foreignColumns: [aiConversations.id],
+			name: "chat_message_refs_conversation_id_fkey"
+		}).onDelete("set null"),
+	foreignKey({
+			columns: [table.aiMessageId],
+			foreignColumns: [aiMessages.id],
+			name: "chat_message_refs_ai_message_id_fkey"
+		}).onDelete("set null"),
+	foreignKey({
+			columns: [table.documentId],
+			foreignColumns: [documents.id],
+			name: "chat_message_refs_document_id_fkey"
+		}).onDelete("set null"),
+	foreignKey({
+			columns: [table.cardId],
+			foreignColumns: [chatCards.id],
+			name: "chat_message_refs_card_id_fkey"
+		}).onDelete("set null"),
+	check("chk_chat_message_refs_provider", sql`provider = ANY (ARRAY['line'::text, 'whatsapp'::text])`),
+	check("chk_chat_message_refs_direction", sql`direction = ANY (ARRAY['in'::text, 'out'::text])`),
+]);
+
+// ---- AI 規則（migrations/0042，src/db/ai-rules.ts、src/lib/ai/rules.ts）----
+export const aiRules = pgTable("ai_rules", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "ai_rules_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id").notNull(),
+	// org = 全組織套用；user = 只套在 userId 本人
+	scope: text().notNull(),
+	userId: text("user_id"),
+	// category = 對到就建議分類；advance_default = 個人預設（例如「我傳的收據都是我先墊的」）；note = 一段放進 prompt 的話
+	kind: text().notNull(),
+	// { partyContains?, taxId?, keyword? }
+	match: jsonb().$type<Record<string, unknown>>().default({}).notNull(),
+	// { categoryId?, categoryName?, ... }
+	action: jsonb().$type<Record<string, unknown>>().default({}).notNull(),
+	// 使用者的原話
+	text: text().notNull(),
+	createdBy: text("created_by"),
+	source: text().default('web').notNull(),
+	applyCount: integer("apply_count").default(0).notNull(),
+	lastAppliedAt: timestamp("last_applied_at", { withTimezone: true, mode: 'string' }),
+	disabledAt: timestamp("disabled_at", { withTimezone: true, mode: 'string' }),
+	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	index("idx_ai_rules_org").on(table.organizationId).where(sql`deleted_at IS NULL`),
+	check("chk_ai_rules_scope", sql`scope = ANY (ARRAY['org'::text, 'user'::text])`),
+	check("chk_ai_rules_scope_user", sql`(scope = 'org'::text) OR (user_id IS NOT NULL)`),
+	check("chk_ai_rules_kind", sql`kind = ANY (ARRAY['category'::text, 'advance_default'::text, 'note'::text])`),
+	check("chk_ai_rules_source", sql`source = ANY (ARRAY['web'::text, 'line'::text, 'whatsapp'::text, 'mcp'::text])`),
+]);
+
+// ---- 總帳與財務報表（migrations/0044、docs/general-ledger.md）----
+// 交易與發票是輸入；src/lib/ledger 即時把它們轉成分錄。這裡只存人寫的東西（設定、科目表、
+// 手動分錄、匯率、財產）和結帳快照。FK 在 DB 端建立。
+
+export const orgAccountingSettings = pgTable("org_accounting_settings", {
+	organizationId: text("organization_id").primaryKey(),
+	jurisdiction: text().default('TW').notNull(),
+	framework: text().default('TW-EAS').notNull(),
+	vatRegime: text("vat_regime").default('general').notNull(),
+	fiscalYearStartMonth: smallint("fiscal_year_start_month").default(1).notNull(),
+	functionalCurrency: char("functional_currency", { length: 3 }).default('TWD').notNull(),
+	booksStartDate: date("books_start_date"),
+	openingEquityAccountId: bigint("opening_equity_account_id", { mode: "number" }),
+	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, () => [
+	check("chk_oas_vat_regime", sql`vat_regime = ANY (ARRAY['general', 'small_scale', 'none'])`),
+	check("chk_oas_fy_month", sql`fiscal_year_start_month BETWEEN 1 AND 12`),
+]);
+
+export const glAccounts = pgTable("gl_accounts", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "gl_accounts_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id").notNull(),
+	code: text().notNull(),
+	name: text().notNull(),
+	nameEn: text("name_en"),
+	type: text().notNull(),
+	section: text().notNull(),
+	cashFlow: text("cash_flow").default('operating').notNull(),
+	systemKey: text("system_key"),
+	isActive: boolean("is_active").default(true).notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	unique("uq_gl_code").on(table.organizationId, table.code),
+	uniqueIndex("uq_gl_system_key").on(table.organizationId, table.systemKey).where(sql`system_key IS NOT NULL`),
+	check("chk_gl_type", sql`type = ANY (ARRAY['asset', 'liability', 'equity', 'revenue', 'expense'])`),
+	check("chk_gl_cash_flow", sql`cash_flow = ANY (ARRAY['cash', 'operating', 'investing', 'financing', 'none'])`),
+]);
+
+export const fxRates = pgTable("fx_rates", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "fx_rates_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id").notNull(),
+	currency: char({ length: 3 }).notNull(),
+	rateDate: date("rate_date").notNull(),
+	rate: numeric({ precision: 14, scale: 6 }).notNull(),
+	source: text().default('manual').notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	unique("uq_fx_rate").on(table.organizationId, table.currency, table.rateDate),
+]);
+
+export const journalEntries = pgTable("journal_entries", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "journal_entries_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id").notNull(),
+	ledger: text().default('both').notNull(),
+	kind: text().default('manual').notNull(),
+	entryDate: date("entry_date").notNull(),
+	memo: text(),
+	snapshotYear: smallint("snapshot_year"),
+	snapshotMonth: smallint("snapshot_month"),
+	sourceType: text("source_type"),
+	sourceId: bigint("source_id", { mode: "number" }),
+	createdBy: text("created_by"),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
+}, () => [
+	check("chk_je_ledger", sql`ledger = ANY (ARRAY['both', 'government', 'management'])`),
+	check("chk_je_kind", sql`kind = ANY (ARRAY['manual', 'opening', 'adjustment', 'snapshot'])`),
+]);
+
+export const journalLines = pgTable("journal_lines", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "journal_lines_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	entryId: bigint("entry_id", { mode: "number" }).notNull(),
+	glAccountId: bigint("gl_account_id", { mode: "number" }).notNull(),
+	debit: numeric({ precision: 18, scale: 2 }).default('0').notNull(),
+	credit: numeric({ precision: 18, scale: 2 }).default('0').notNull(),
+	currency: char({ length: 3 }),
+	fxAmount: numeric("fx_amount", { precision: 18, scale: 2 }),
+	partyId: bigint("party_id", { mode: "number" }),
+	employeeId: bigint("employee_id", { mode: "number" }),
+	// 銀行科目那一行屬於哪個帳戶（快照的對帳與外幣評價要用）
+	bankAccountId: bigint("bank_account_id", { mode: "number" }),
+	memo: text(),
+}, (table) => [
+	index("idx_jl_entry").on(table.entryId),
+	index("idx_jl_account").on(table.glAccountId),
+	check("chk_jl_amounts", sql`debit >= 0 AND credit >= 0 AND NOT (debit > 0 AND credit > 0)`),
+]);
+
+export const fiscalPeriods = pgTable("fiscal_periods", {
+	organizationId: text("organization_id").notNull(),
+	year: smallint().notNull(),
+	month: smallint().notNull(),
+	status: text().default('open').notNull(),
+	closedAt: timestamp("closed_at", { withTimezone: true, mode: 'string' }),
+	closedBy: text("closed_by"),
+}, () => [
+	check("chk_fp_status", sql`status = ANY (ARRAY['open', 'closed'])`),
+]);
+
+export const fixedAssets = pgTable("fixed_assets", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "fixed_assets_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id").notNull(),
+	name: text().notNull(),
+	acquiredOn: date("acquired_on").notNull(),
+	cost: numeric({ precision: 18, scale: 2 }).notNull(),
+	salvageValue: numeric("salvage_value", { precision: 18, scale: 2 }).default('0').notNull(),
+	usefulLifeMonths: integer("useful_life_months").notNull(),
+	assetAccountId: bigint("asset_account_id", { mode: "number" }),
+	sourceTransactionId: bigint("source_transaction_id", { mode: "number" }),
+	disposedOn: date("disposed_on"),
+	note: text(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
+});
+
+// 匯入過的銀行對帳單明細（migrations/0049，src/db/bank-import.ts）：一行一列，line_hash 去重。
+export const bankStatementLines = pgTable("bank_statement_lines", {
+	id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity({ name: "bank_statement_lines_id_seq", startWith: 1, increment: 1, minValue: 1, cache: 1 }),
+	organizationId: text("organization_id").notNull(),
+	bankAccountId: bigint("bank_account_id", { mode: "number" }).notNull(),
+	lineHash: text("line_hash").notNull(),
+	txnAt: timestamp("txn_at", { withTimezone: true, mode: 'string' }).notNull(),
+	currency: char({ length: 3 }).notNull(),
+	withdrawal: numeric({ precision: 18, scale: 2 }),
+	deposit: numeric({ precision: 18, scale: 2 }),
+	balance: numeric({ precision: 18, scale: 2 }),
+	bankRef: text("bank_ref"),
+	remarks: text(),
+	isCorrection: boolean("is_correction").default(false).notNull(),
+	// matched | created | correction_pair | skipped
+	status: text().notNull(),
+	note: text(),
+	transactionId: bigint("transaction_id", { mode: "number" }),
+	importedByUserId: text("imported_by_user_id"),
+	importedAt: timestamp("imported_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	unique("uq_bank_statement_line").on(table.organizationId, table.lineHash),
+	index("idx_bsl_transaction").on(table.organizationId, table.transactionId).where(sql`transaction_id IS NOT NULL`),
+	foreignKey({
+			columns: [table.bankAccountId],
+			foreignColumns: [bankAccounts.id],
+			name: "bank_statement_lines_bank_account_id_fkey"
+		}),
+	foreignKey({
+			columns: [table.transactionId],
+			foreignColumns: [transactions.id],
+			name: "bank_statement_lines_transaction_id_fkey"
+		}).onDelete("set null"),
+	check("chk_bsl_status", sql`status = ANY (ARRAY['matched', 'created', 'correction_pair', 'skipped'])`),
 ]);

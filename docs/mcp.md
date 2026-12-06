@@ -76,19 +76,36 @@ echo it back as the `resource` parameter on the authorize and token requests.
 All data is scoped to your organization. The token only carries your user id, so
 the server resolves your org from membership (matching the dashboard's behaviour).
 
-If you belong to **multiple orgs**, the server never guesses. Two options:
+If you belong to **multiple orgs**, tools act on your **current organization** —
+the one you last selected in the web app's org switcher (`"user".current_org_id`,
+migration 0046; the in-app AI and the LINE / WhatsApp bot share it). No asking:
 
-- **One connection (recommended):** add a single `<BASE_URL>/mcp`. The server
-  `instructions` tell the model to call `list_organizations` at the start of a
-  session and ask which org to use, then pass it as `organizationId` on every
-  call. If it skips that, org-scoped tools return an "ambiguous organization"
-  error listing the choices, so it must ask and retry — no data ever lands in the
-  wrong org.
+- **One connection (recommended):** add a single `<BASE_URL>/mcp`. With no
+  `organizationId`, a tool resolves: your current org (if you are still a member)
+  → your only org → your earliest-joined org. It never fails with "ambiguous".
+  Pass `organizationId` (id or slug, membership-checked) only to act on another
+  org. The `instructions` tell the model to look in your other orgs
+  (`list_organizations`, then retry with `organizationId`) when a party, contract
+  or project you name isn't in the current one, and to say which org the answer
+  comes from.
 - **Pin per connection:** add `<BASE_URL>/mcp?org=<slug-or-id>` (validated
-  against your memberships) — one connection per org, no asking. The `/dashboard/settings/mcp`
-  page lists ready-to-copy per-org URLs.
+  against your memberships) — one connection per org, regardless of the current
+  org. The `/dashboard/settings/mcp` page lists ready-to-copy per-org URLs.
+
+Every `tools/call` result says which org it ran in: `_meta["pathors/organization"]
+= { id, name, slug }` on the result, plus a last text content item
+`Organization: <name>`. `structuredContent` and each tool's `outputSchema` are
+unchanged.
 
 With a single-org account it just uses that org automatically.
+
+**API keys (headless agents).** `/mcp` also accepts an organization API key
+(`Authorization: Bearer pik_…`, created in 設定 › API) for agents that can't do
+OAuth. The key runs as the member who created it, is pinned to its organization
+(`?org` and `organizationId` can't move it), a read-only key only lists and calls
+`[read]` tools, `list_my_invitations` / `accept_invitation` are unavailable, every
+call (reads included) is logged with channel `api` and the key name, and the same
+per-key rate limit as the REST API applies. See [api.md](./api.md).
 
 ## Tools
 
@@ -115,7 +132,8 @@ the `tools-*.ts` modules):
   `pay_employee_salary` gets `destructiveHint: true`
   — it writes the payslip plus the salary-expense ledger entry, the month can't
   be booked twice and no tool reverses it; and `set_subscription_period`
-  (an upsert) and `unmark_accountant_notified` (clears a flag to null) get
+  (an upsert), `set_payment_allocations` (replaces the whole set) and
+  `unmark_accountant_notified` (clears a flag to null) get
   `idempotentHint: true`, which the `update_`/`delete_` prefix rule misses;
 - a `[read]` / `[write]` / `[delete]` tag prefixed to the description, so
   clients can group read vs write at a glance;
@@ -125,8 +143,8 @@ the `tools-*.ts` modules):
 - `_meta["openai/toolInvocation/invoking" | "invoked"]`, the status line ChatGPT
   shows while a call is in flight.
 
-**Output schemas.** Every tool declares an `outputSchema` — all 111 of them, as of
-server version 1.13.0 (the Simpany tools whose result shape comes from Simpany's
+**Output schemas.** Every tool declares an `outputSchema` — all 116 of them, as of
+server version 1.14.0 (the Simpany tools whose result shape comes from Simpany's
 unofficial API declare an open object schema). When a tool declares one the handler additionally returns
 the result as MCP `structuredContent` (the JSON text block stays, per MCP's
 back-compat recommendation), which is what ChatGPT and Codex prefer over parsing
@@ -152,7 +170,7 @@ note }`. A new tool whose return shape isn't stable and object-rooted may still
 omit `outputSchema`; it just keeps the JSON-in-a-text-block result shape. Do not
 declare a schema you cannot guarantee.
 
-**Discovery** — `list_organizations` (call first), `get_financial_overview`.
+**Discovery** — `list_organizations` (names the current org in `hint`), `get_financial_overview`.
 Organizations are created in the web app, not over MCP.
 
 **Invitations** — `list_my_invitations` / `accept_invitation`. Invitations are
@@ -182,18 +200,92 @@ managed with `create_billing_item` / `update_billing_item` / `delete_billing_ite
 recurring fees belong in subscriptions instead, and their periods appear on the
 board automatically. `sync_billing_calendar` pushes the board to Google Calendar.
 
-> Money actually received is always computed from ledger transactions bound to the
-> charge (`billingItemId`) or to a subscription period — never from `paidOn`, which
-> is only a human annotation.
+> Money actually received is always computed from ledger income — through its
+> payment allocations, or its single binding (`billingItemId` / subscription period /
+> `contractId`) when it has none — never from `paidOn`, which is only a human annotation.
+
+**Payment allocations (收款分配, migrations/0041)** — one income transaction can be
+split across several receivables with `set_payment_allocations` (`transactionId`,
+`allocations: [{ subscriptionId + subscriptionPeriod | billingItemId | contractId,
+amount, fee?, note? }]`), which replaces the transaction's whole set (`[]` clears it).
+`fee` is not money: it is an agreed shortfall (remittance fee / FX) that we absorb,
+so the receivable counts as collected. Rules (`src/lib/payment-allocation.ts`,
+SQL in `src/db/allocations.ts`): a transaction with any allocation rows is counted
+only through them; one without falls back to its single binding as one allocation
+of the full amount, fee 0 (precedence subscription period > billing item >
+contract). Collected for a target = Σ(amount + fee) of its effective allocations,
+same currency only, compared with the gross receivable; Σ amount ≤ the transaction
+amount. A contract's 已收 = allocations to the contract + to its billing items + to
+periods of subscriptions bound to it. So `paid` / `received` on `list_billing_status`,
+`get_subscription_schedule`, `list_contracts` and `contractProgress` include absorbed
+fees, and each also returns `feeAbsorbed`. `set_payment_allocations` returns the
+stored rows plus the progress of every target touched (before and after) and
+`contractProgress`. `list_payment_allocations` lists effective allocations by
+`transactionId`, by one target, or by transaction-date range (`source` =
+`allocation` | `legacy`, with the transaction's `book`) and totals `absorbedFees`
+per currency; the 報表 page shows the 管理帳 year-to-date total under 應收帳齡.
+`update_transaction` can set `billingItemId` (0 clears); editing a transaction's
+single binding or amount first drops an allocation set that is only a mirror of
+the old binding (what 0041 migrated), so the edit takes effect — a real split is
+left alone. `set_payment_allocations` is annotated idempotent and audit-logged as
+an `update` of the transaction.
+
+**營業稅別 (VAT treatment, migrations/0040)** — contracts, subscriptions and billing
+items carry optional `taxTreatment` (`taxable` 應稅 5% | `zero_rated` 零稅率 |
+`exempt` 免稅 | `none` 不加收營業稅) and `amountBasis` (`net` 未稅 | `gross` 含稅).
+`amount` is net unless `amountBasis=gross`. `null` inherits: a subscription or
+billing item bound to a contract always follows the contract; otherwise its own
+field, then the organization default (組織設定). The create/update tools accept
+both fields (`null` = inherit). Every list tool (`list_contracts`,
+`list_subscriptions`, `list_billing_status`, `list_upcoming_billing`,
+`get_subscription_schedule`, and `contractProgress`) returns the **effective**
+`taxTreatment` / `amountBasis` plus `net` / `tax` / `gross`. Collection status
+(已收／未收／收齊／逾期, `remaining`, `fullyCollected`, a board row's `expected`,
+a period's `expected`) always compares received income against **gross**;
+revenue estimates should use **net**. `set_subscription_period`'s
+`expectedAmount` is in the subscription's basis.
 
 **Ledger (management & tax books)** — `list_transactions`, `get_transaction`,
 `list_outstanding_advances`, `create_transaction` (expense/income/advance/transfer),
-`update_transaction` (date/amount/category/project/…), `delete_transaction`,
+`update_transaction` (date/amount/category/project/contract/billing item/invoice/…), `delete_transaction`,
 `create_reimbursement` (book an advance as repaid). Rows imported by an
 integration (the Wise sync) carry `externalSource` / `externalRef` and
 `needsReview` (待確認); `list_transactions` takes `needsReview: true` to list only
 those, and `update_transaction` clears the flag when it sets a category (or pass
 `needsReview: false` explicitly).
+Every transaction also carries `bankMemo` (the bank's own remark text, verbatim — separate
+from `description`) and `bankRef` (the bank's transaction reference number).
+`create_transaction` / `bulk_create_transactions` / `update_transaction` accept both; when an
+entry comes from a bank statement, transfer slip or screenshot the assistant always fills them.
+The Wise sync fills them from Wise's payment reference / description and `referenceNumber`
+(and backfills older synced rows when a re-sync sees them), and the SinoPac statement import
+(帳戶頁「匯入永豐明細」, `scripts/import-sinopac-statement.ts`) fills them on matched rows.
+`list_transactions` takes `query`, a case-insensitive text search over description,
+`bankMemo`, `bankRef` and the counterparty name.
+
+**Document inbox (收件匣)** — `upload_document` (owner/admin only) stores a file
+(`fileName`, `contentType`, `contentBase64` — standard base64, a `data:…;base64,`
+prefix is accepted) in the organization's inbox and returns `documentId`. Same rules
+as files sent to the LINE / WhatsApp bot: PDF or images only, 10 MB max, stored under
+`mcp/<orgId>/…` with `documents.source = 'mcp'`. It does not attach anything: pass
+`documentIds: [documentId]` and `docKind` (`receipt`, `e_invoice`, `paper_invoice`,
+`other`) to `update_transaction` (or `create_transaction`) to attach it. Unattached
+inbox files are deleted after 30 days. The in-app assistant and chat bots do not get
+this tool (their files already land in the inbox from the conversation).
+
+**Data links (資料聯動，see `docs/data-links.md`)** — every write goes through one
+linking layer: a billing item / subscription / contract passes its contract and project
+down to the transaction, and an income row with a customer but no link is matched
+against that customer's open billing items, subscription periods and contracts. Write
+tools (`create_transaction`, `bulk_create_transactions`, `update_transaction`,
+`create_reimbursement`) accept `billingItemId` and return `links` (what got linked and
+how), `unlinked` (reason + candidates) and `hints` (contract fully collected, project
+ready to close); `partySimilar` appears when `partyName` created a party that looks like
+an existing one. When there are candidates the assistant asks the user once instead of
+guessing. `list_unlinked_transactions` lists rows waiting for a link,
+`resolve_transaction_link` applies the user's choice (candidate, skip, or party), and
+`rescan_transaction_links` (dry run by default) flags older unlinked income for review
+without linking anything.
 
 **Spend analysis (支出分析)** — `monthly_spend_breakdown` (`dimension`:
 `category` | `vendor`, `months?` 1–24 default 12, `partyId?`, `categoryId?`).
@@ -207,6 +299,23 @@ foreign currency at its booked `amount_twd` (rows without one are counted in
 carry month-over-month change and `isNew` (first expense ever falls in the
 window). The shaping is the same pure function the page uses
 (`src/lib/spend-trend.ts`).
+
+**Financial statements (財務報表, see `docs/general-ledger.md`)** — read-only, computed on
+the fly by `src/lib/ledger` from transactions and invoices, the same functions behind 報表 >
+財務報表 and its Excel export. `get_financial_statement` (`report`: `balance_sheet` |
+`income_statement` | `cash_flow` | `equity_changes` | `trial_balance`; `ledger`: `government`
+政府帳 (default) | `management` 管理帳; `from?`, `to?` / `as_of?` — defaults to the start of the
+fiscal year through today; `compare_from?` / `compare_to?` adds a comparison column) returns the
+rows with zh-TW names plus the ledger checks. `list_ledger_review_items` (`as_of?`) lists the data
+problems behind the books (uncategorized, missing / estimated FX, unlinked invoices, receivables
+not settled, 股東往來 plugs on the government ledger, …) with the source id to fix them.
+`get_vat_report` (`year`) gives one row per filing period (bi-monthly 401 or quarterly small-scale)
+with invoice-side and ledger-side figures side by side. `create_journal_entry` (`date`, `ledger?`
+both | government | management, `kind?` manual | opening | adjustment, `memo?`, `lines` with
+`accountCode` or `glAccountId` plus a debit or a credit) writes a manual 傳票 — accruals such as
+unpaid salary, opening balances, year-end adjustments; debits must equal credits and closed periods
+are rejected. `unlink_payslip_payment` (`payslipId`) turns a payslip back to unpaid when the
+salary transaction it points to actually paid another month; the transaction is left as is.
 
 **Accounting master data** — parties: `list_parties`/`get_party`/`create_party`/
 `update_party`/`delete_party`/`merge_parties`; categories: `list_categories`/`create_category`/
@@ -238,8 +347,8 @@ so a recurring fee quoted in a contract stays traceable — `list_subscriptions`
 returns it as `contractId` / `contractTitle`. Contract status is stored, not derived: linking
 an income transaction that fills the contract does **not** move it to
 `completed` on its own. So `create_transaction` / `bulk_create_transactions` /
-`update_transaction` return `contractProgress` (amount / received / remaining /
-`fullyCollected`) for every contract they touched — when a contract comes back
+`update_transaction` return `contractProgress` (amount / net / tax / gross /
+received / remaining = gross − received / `fullyCollected`) for every contract they touched — when a contract comes back
 fully collected while still draft/active, the client is told to surface it and
 ask the user before calling `update_contract` with `status='completed'`. Status
 is never flipped automatically.
@@ -279,7 +388,7 @@ auto-sync right now for the current organization only — the same code path as 
 06:00 Taipei Cron Trigger (Simpany invoices + salary declarations, Wise
 transactions, Azure / GCP billing within the ticked scope + reconciliation; never
 issues or voids invoices).
-**Recurring expenses (固定支出)** — `list_recurring_expenses` (with the next
+**Recurring expenses (固定支出)** — now stored on vendor billing accounts (one account with a charge schedule = one recurring expense; vendors without an integration are `provider: other` manual accounts). Prefer `upsert_vendor_billing_account` / `list_vendor_billing_accounts`; the recurring tools below remain as compatibility shims and return vendor billing account ids. `list_recurring_expenses` (with the next
 charge date on the Asia/Taipei calendar) and owner/admin-only
 `create_`/`update_`/`delete_recurring_expense` record which vendor charges on
 which schedule and with which payment method (`paymentMethodId`, from
@@ -351,19 +460,66 @@ world; syncing Azure / GCP is `run_integration_sync`):
 | Tool | Inputs | Notes |
 | --- | --- | --- |
 | `list_vendor_billing_accounts` | `provider?`, `status?`, `needsAttention?` | Which platform account is paid by which payment method, with party, owner, resource count, latest invoice and `attention` reasons (expiring card, no payment method, manual data unconfirmed > 180 days, invoice unmatched > 45 days or overdue at the provider, gone missing at the provider). |
-| `get_vendor_billing_account` | `id` | + resources (Azure subscriptions / GCP projects), recent invoices with linked / suggested ledger transactions, monthly cost totals (analytics only). |
-| `upsert_vendor_billing_account` | `id?`, `provider`, `externalId?`, `displayName`, `partyId?`, `matchPartyIds?`, `paymentMethodId?`, `ownerUserId?`, `ledgerMode?`, `status?`, `note?` | Owner/admin. Synced accounts only accept party / match parties / payment method / owner / ledger mode / note. Every referenced id must belong to the org. |
+| `get_vendor_billing_account` | `id` | + resources (Azure subscriptions / GCP projects), recent invoices with linked / suggested ledger transactions, monthly cost totals per currency: `grossAmount` (usage), `promotionCredit` (GCP promotion credits, negative; 0 for Azure) and `amount` (paid = gross + credit). Account rows include `bookPromotionCredits`. |
+| `upsert_vendor_billing_account` | `id?`, `provider`, `externalId?`, `displayName`, `partyId?`, `matchPartyIds?`, `paymentMethodId?`, `ownerUserId?`, `ledgerMode?`, `bookPromotionCredits?`, `status?`, `note?` | Owner/admin. Synced accounts only accept party / match parties / payment method / owner / ledger mode / `bookPromotionCredits` (GCP: book the credit-covered cost of each closed month to the management books as an expense + an equal 抵用點數 income, `book = internal`; default on, off only stops new entries) / note. Every referenced id must belong to the org. |
 | `list_payment_methods` | — | Cards (brand, last 4, expiry, holder — never full numbers), reseller invoices, bank transfers, Wise cards; settles-from ledger account; the accounts each pays. |
 | `upsert_payment_method` | `id?`, `kind`, `label`, `brand?`, `last4?`, `expiryMonth?`, `expiryYear?`, `holderName?`, `settlesFromAccountId?`, `isActive?`, `note?` | Owner/admin. `last4` must be exactly 4 digits (longer input is rejected). Azure-synced cards only accept label / settles-from / active / note. |
 | `list_vendor_invoices` | `matchStatus?`, `billingAccountId?`, `limit?` | Azure invoices and GCP monthly totals (BigQuery export) with their reconciliation status. |
 | `resolve_vendor_invoice` | `id`, `action` (`confirm` / `link` / `unlink` / `ignore` / `create`), `transactionId?` | Owner/admin. `link` checks the transaction is in the org; several invoices may share one transaction. `create` books a needs-review expense (management books, `book: internal`) — ask the user first. |
 
-**Not exposed (do in the app):** creating an organization, uploading
-invoice/receipt **files** (R2), multi-currency FX entry, and *connecting* Google
-Calendar (the OAuth consent needs a browser — do it once in 設定 › 整合, after which
-`sync_billing_calendar` works over MCP), and connecting / switching / disconnecting
-integrations (credentials must not pass through an AI conversation). These need
-file handling or extra UI.
+**Settings** (`src/lib/mcp/tools-settings.ts`, `src/lib/mcp/tools-vendor-billing-admin.ts`).
+Everything an owner/admin can click in 設定 › 整合 / 基本資料 / API and on the vendor-billing
+page has a tool, running the **same service code** as the web server actions
+(`src/lib/integrations/settings-service.ts`, `src/lib/wise-sync.ts`,
+`src/lib/google-calendar.ts`, `src/lib/vendor-billing/*`) — the actions only add the session
+and role check and log with channel `web`. Writes are owner/admin; the activity log records
+them under `mcp` (or `api` for an API key). Anything irreversible needs `confirm: true`.
+
+| Tool | Inputs | Notes |
+| --- | --- | --- |
+| `get_integration_connect_link` | `provider` | URL that opens the connect / reconnect sheet directly (`/dashboard/settings/integrations?connect=<provider>&org=<slug>`). Use it whenever a connection needs a secret. The page refuses to open it for a different active organization. Also lists `secretFreeModes`. |
+| `connect_integration` | `provider`, `values` | **Secret-free connections only** — today GCP `authMode: "workload_identity"` (`wifAudience`, `serviceAccountEmail`, optional BigQuery). Tested live with the provider's `testConnection` and saved only when it passes; starts switched off. Any credential field in `values`, or a mode that needs one, is refused before anything runs. |
+| `set_integration_enabled` | `provider`, `enabled` | Switching on needs `status = connected`. |
+| `set_integration_auto_sync` | `provider` (simpany / wise / azure / gcp), `autoSync` | Daily 06:00 Taipei auto-sync switch. |
+| `disconnect_integration` | `provider`, `confirm` | Deletes credentials, token cache and config. Destructive. |
+| `get_cloud_billing_scope` | `provider` (azure / gcp) | Discovered billing profiles / accounts, which are ticked, BigQuery export, GCP auth mode + workload-identity subject and `gcloud` binding command. |
+| `set_cloud_billing_scope` | `provider`, `ids`, `bigQuery?` | Replaces the selection; only discovered ids are kept (`ignoredIds` lists the rest). `bigQuery` (GCP): omit = keep, `null` = clear. |
+| `refresh_cloud_billing_discovery` | `provider` | Re-lists candidates (read-only calls to the platform). Open world. |
+| `get_wise_account_mappings` | — | Wise balances ↔ ledger accounts + cutover dates. |
+| `set_wise_account_mappings` | `mappings[]` (`balanceId`, `bankAccountId`, `syncFrom?`) | Only listed balances change. Same validation as the web table (same currency, one account per balance, YYYY-MM-DD). |
+| `refresh_wise_balances` | — | Read-only GET to Wise. Open world. |
+| `get_calendar_settings` | — | Connected?, by whom, reminder days. Connecting Google Calendar still needs a browser sign-in. |
+| `set_calendar_reminder_days` | `days` (0–60) | Re-pushes events. Open world. |
+| `disconnect_calendar` | `confirm` | Deletes the sub-calendar in Google. Destructive, open world. |
+| `update_organization` | `name` | Renames the org (slug unchanged). |
+| `list_api_keys` | — | Name, prefix, scope, creator, expiry, last use, status. Never the key or its hash. |
+| `revoke_api_key` | `id`, `confirm` | Immediate, irreversible. Creating keys is web-only (it produces a secret). |
+| `verify_vendor_billing_account` | `id` | 確認資料無誤. |
+| `delete_vendor_billing_account` | `id`, `confirm` | Manual accounts only (synced ones come back; narrow the scope instead). |
+| `delete_payment_method` | `id`, `confirm` | Manual payment methods only. |
+| `reconcile_vendor_invoices` | — | 立即對帳 (no external calls). |
+| `sync_vendor_billing` | — | 立即同步 Azure / GCP within the scope, then reconcile. Open world. |
+| `list_vendor_invoice_link_candidates` | `invoiceId` | Candidates for `resolve_vendor_invoice` `link`. |
+
+**Credentials never pass through MCP or the REST API.** Connecting Simpany (password),
+Wise (API token), Azure (client secret), GCP with a JSON key, or Discord (webhook URL) is
+web-only: the tool hands back a deep link to the connect sheet. A provider mode that needs no
+secret may use `connect_integration`; a new provider that adds one gets it for free as long
+as its catalog entry puts every secret in `credentialFields` (`applicableCredentialKeys` decides).
+No tool returns a credential, token or ciphertext.
+
+**Not exposed (do in the app), and why:**
+
+- Creating an organization, uploading invoice/receipt **files** (R2), multi-currency FX
+  entry — need file handling or extra UI.
+- Entering integration secrets, and *connecting* Google Calendar (OAuth consent needs a
+  browser) — see above.
+- **Creating** an API key — it produces a secret.
+- **Members & invitations** (invite, change role, remove, cancel an invitation, delete the
+  org) — these decide who can see the books and send email to outside addresses; they go
+  through better-auth's organization API, which needs the browser session. Kept in
+  成員 (Members) on purpose.
+- Personal MCP OAuth grants (設定 › MCP) — per-user, not org settings.
 Deletes that would break references return a clear error suggesting
 deactivation/archiving instead.
 

@@ -8,9 +8,9 @@ import type { Dictionary } from "./dictionary";
  */
 const integrations = {
   title: { "zh-TW": "整合", en: "Integrations" },
-  description: {
-    "zh-TW": "把這個組織接上外部服務。每個整合預設關閉：先連接（輸入憑證並實測），再手動開啟。",
-    en: "Connect this organization to external services. Every integration starts off: connect it first (credentials are tested), then switch it on.",
+  connectLinkOtherOrg: {
+    "zh-TW": "這個連接網址是給組織「{org}」的。請先從左上角切換到那個組織，再重新打開網址。",
+    en: "This connect link is for the organization \"{org}\". Switch to it from the top-left menu, then open the link again.",
   },
   readOnlyNote: {
     "zh-TW": "只有組織的擁有者或管理員可以連接、開關或中斷整合。",
@@ -94,6 +94,8 @@ const integrations = {
     connected: { "zh-TW": "已連接", en: "Connected" },
     needsReauth: { "zh-TW": "需要重新連接：{error}", en: "Needs reconnecting: {error}" },
     error: { "zh-TW": "發生錯誤：{error}", en: "Error: {error}" },
+    needsReauthShort: { "zh-TW": "需要重新連接", en: "Needs reconnecting" },
+    errorShort: { "zh-TW": "同步失敗", en: "Sync failed" },
     unknownError: { "zh-TW": "外部服務拒絕了憑證", en: "the service rejected the credentials" },
     connectedBy: { "zh-TW": "由 {name} 於 {date} 連接", en: "Connected by {name} on {date}" },
     lastSynced: { "zh-TW": "上次成功呼叫：{date}", en: "Last successful call: {date}" },
@@ -105,16 +107,14 @@ const integrations = {
     reconnect: { "zh-TW": "重新連接", en: "Reconnect" },
     disconnect: { "zh-TW": "中斷連接", en: "Disconnect" },
     manage: { "zh-TW": "管理", en: "Manage" },
-    toggleLabel: { "zh-TW": "開啟 {name}", en: "Enable {name}" },
+    enabledLabel: { "zh-TW": "啟用整合", en: "Enabled" },
+    toggleLabel: { "zh-TW": "啟用 {name}", en: "Enable {name}" },
   },
   notImplemented: { "zh-TW": "尚未開放連接", en: "Not available yet" },
   autoSync: {
-    label: { "zh-TW": "自動同步", en: "Auto-sync" },
+    label: { "zh-TW": "每日自動同步", en: "Daily auto-sync" },
+    offHint: { "zh-TW": "整合關閉時不會同步", en: "No sync while the integration is off" },
     toggleLabel: { "zh-TW": "{name} 每日自動同步", en: "Daily auto-sync for {name}" },
-    schedule: {
-      "zh-TW": "已開啟、狀態正常且沒關掉「自動同步」的整合，每天台北時間 06:00 會自動同步一次（Simpany：最近 90 天發票 + 今年薪資申報；Wise：交易，新列標為待確認；Azure / GCP：勾選範圍內的計費帳號、資源與帳單，並和帳本對帳）。",
-      en: "Every day at 06:00 Taipei time, each integration that is switched on, healthy and has auto-sync on is synced once (Simpany: last 90 days of invoices + this year's salary declarations; Wise: transactions, new rows flagged for review; Azure / GCP: billing accounts, resources and invoices within the selected scope, reconciled against the ledger).",
-    },
     last: {
       "zh-TW": "上次自動同步：{date} · {result}",
       en: "Last auto-sync: {date} · {result}",
@@ -130,7 +130,7 @@ const integrations = {
       en: "Auto-sync finished: {ok} succeeded, {failed} failed",
     },
     runNothing: {
-      "zh-TW": "沒有可自動同步的整合（需要已開啟、狀態正常且自動同步開著）",
+      "zh-TW": "沒有可自動同步的整合（需要已啟用、狀態正常且每日自動同步開著）",
       en: "Nothing to sync (an integration must be switched on, healthy and have auto-sync on)",
     },
   },
@@ -197,6 +197,10 @@ const integrations = {
       "zh-TW": "{name} 需要先重新連接才能開啟",
       en: "{name} must be reconnected before it can be switched on",
     },
+    secretRequired: {
+      "zh-TW": "{name} 的這種連接方式需要輸入憑證（密碼、token、金鑰），憑證不經過 MCP／API，請 owner 或 admin 到 設定 › 整合 的連接視窗輸入",
+      en: "Connecting {name} this way needs a secret (password, token or key). Secrets never go through MCP or the API — an owner or admin must enter them in the connect sheet under Settings › Integrations.",
+    },
     encryptionKeyMissing: {
       "zh-TW": "伺服器尚未設定 FIELD_ENCRYPTION_KEYS，無法安全儲存憑證，請聯絡系統管理員",
       en: "FIELD_ENCRYPTION_KEYS is not configured on the server, so credentials cannot be stored safely. Contact your administrator.",
@@ -214,10 +218,6 @@ const integrations = {
     title: {
       azure: { "zh-TW": "Azure 計費範圍", en: "Azure billing scope" },
       gcp: { "zh-TW": "Google Cloud 計費範圍", en: "Google Cloud billing scope" },
-    },
-    description: {
-      "zh-TW": "勾選屬於這個組織的計費帳號；同步只會讀取勾選的項目。",
-      en: "Tick the billing accounts that belong to this organization; sync only reads the ticked ones.",
     },
     empty: {
       "zh-TW": "沒有勾選任何範圍，同步不會讀取任何計費資料。",
@@ -243,8 +243,8 @@ const integrations = {
       projectId: { "zh-TW": "專案 ID", en: "Project ID" },
       dataset: { "zh-TW": "Dataset", en: "Dataset" },
       hint: {
-        "zh-TW": "每個帳號的資料表 gcp_billing_export_v1_<帳號> 會自動偵測。",
-        en: "Each account's table gcp_billing_export_v1_<account> is detected automatically.",
+        "zh-TW": "每個帳號的資料表會自動偵測：標準表 gcp_billing_export_v1_<帳號>，沒有的話用明細表 gcp_billing_export_resource_v1_<帳號>。",
+        en: "Each account's table is detected automatically: the standard gcp_billing_export_v1_<account>, or the detailed gcp_billing_export_resource_v1_<account> if there is no standard one.",
       },
     },
     auth: {

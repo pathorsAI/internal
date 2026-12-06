@@ -1,8 +1,10 @@
 import { type ToolContext, tools } from "./tools";
 import { type ToolAnnotations, type ToolDef, resolveOrg } from "./shared";
-import { logMcp, type ActivityAction } from "@/db/activity";
+import { logAi, logApi, logChat, logMcp, type ActivityAction, type ToolCallChannel } from "@/db/activity";
 import { publicBaseUrl, trustedOrigins } from "@/lib/base-url";
 import { MCP_SERVER_ICONS } from "./mcp-icons";
+import { getOrgSummary, type OrgSummary } from "./org";
+import { recordToolCall } from "@/lib/usage/record";
 
 type McpAudit = {
   action: ActivityAction;
@@ -28,6 +30,7 @@ const AUDIT_VERB_PREFIXES: ReadonlyArray<[prefix: string, action: ActivityAction
 const AUDIT_BY_NAME: Record<string, Pick<McpAudit, "action" | "entityType">> = {
   bulk_create_transactions: { action: "create", entityType: "transaction" },
   pay_employee_salary: { action: "create", entityType: "payslip" },
+  unlink_payslip_payment: { action: "update", entityType: "payslip" },
   mark_accountant_notified: { action: "update", entityType: "transaction" },
   unmark_accountant_notified: { action: "update", entityType: "transaction" },
   list_employees: { action: "read", entityType: "employee" },
@@ -40,13 +43,24 @@ const AUDIT_BY_NAME: Record<string, Pick<McpAudit, "action" | "entityType">> = {
   resolve_vendor_invoice: { action: "update", entityType: "vendor_invoice" },
   // 合併交易對象：記在目標上（結果的 id）；來源同時被軟刪除。
   merge_parties: { action: "update", entityType: "party" },
+  // 待連結：掛上候選 / 略過 / 指定對象，都記在交易上
+  resolve_transaction_link: { action: "update", entityType: "transaction" },
+  // 收款分配（0043）：記在交易上（結果的 id 就是 transactionId），與網頁端 logWeb 一致。
+  set_payment_allocations: { action: "update", entityType: "transaction" },
+  // 成員提交自己的代墊（tools-transactions.ts）：建一筆 advance 交易。
+  submit_advance: { action: "create", entityType: "transaction" },
+  // API / MCP 上傳檔案到收件匣（tools-documents.ts）：記在新建的 document 上（結果的 documentId）。
+  upload_document: { action: "create", entityType: "document" },
+  // AI 規則（tools-ai-rules.ts）：remove_ 是軟刪。
+  remove_ai_rule: { action: "delete", entityType: "ai_rule" },
 };
 
-/** The numeric entity id a tool result names, if any (`id`, else first of `ids`). */
+/** The numeric entity id a tool result names, if any (`id`, then `documentId`, else first of `ids`). */
 function auditEntityId(out: unknown): number | null {
   if (!out || typeof out !== "object") return null;
   const o = out as Record<string, unknown>;
   if (typeof o.id === "number") return o.id;
+  if (typeof o.documentId === "number") return o.documentId;
   if (Array.isArray(o.ids) && typeof o.ids[0] === "number") return o.ids[0];
   return null;
 }
@@ -54,7 +68,7 @@ function auditEntityId(out: unknown): number | null {
 // Derive an audit-log entry from a tool name + its result. Returns null for
 // most read-only tools (list_/get_/...) so only writes get logged. Entity
 // types match the web side.
-function deriveMcpAudit(name: string, out: unknown): McpAudit | null {
+export function deriveMcpAudit(name: string, out: unknown): McpAudit | null {
   const entityId = auditEntityId(out);
   const byPrefix = AUDIT_VERB_PREFIXES.find(([prefix]) => name.startsWith(prefix));
   if (byPrefix) {
@@ -73,8 +87,9 @@ function deriveMcpAudit(name: string, out: unknown): McpAudit | null {
 
 // Minimal MCP server over JSON-RPC 2.0 (Streamable HTTP, stateless). No SDK
 // dependency — Workers-friendly. Handles initialize / tools.list / tools.call /
-// ping and ignores notifications. Auth (bearer token -> userId) is done by
-// withMcpAuth in the route; this module trusts ctx.userId.
+// ping and ignores notifications. Auth (OAuth bearer token -> userId, or an
+// organization API key -> its creator + ctx.apiKey) is done in the route; this
+// module trusts ctx.userId.
 
 // ---------------------------------------------------------------------------
 // Server identity
@@ -82,7 +97,7 @@ function deriveMcpAudit(name: string, out: unknown): McpAudit | null {
 
 /** Bump on every published change to tools, schemas or instructions. Clients
  *  (and OpenAI's plugin "Scan Tools") key their cached snapshot off this. */
-export const SERVER_VERSION = "1.13.0";
+export const SERVER_VERSION = "1.19.0";
 
 /** Public base URL of this deployment; doubles as the OAuth issuer.
  *  Keep in sync with the `resource` passed to `mcp()` in src/lib/auth.ts. */
@@ -117,17 +132,15 @@ const SERVER_INFO = {
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 
-// Returned to the client at initialize. Steers the model to confirm the org
-// before doing org-scoped work — important because the signed-in account may
-// belong to multiple organizations and we never guess.
+// Returned to the client at initialize. 組織預設是使用者「目前的組織」（網頁切換器選的那個，
+// migrations/0046），不再要模型每段對話先問一次；每個 tools/call 結果都帶它實際跑在哪個組織
+// （_meta["pathors/organization"] 與一行 "Organization: <name>"）。
 const INSTRUCTIONS = [
   "This server is the operational surface for one organization's bookkeeping: ledger transactions (management & tax books), parties, categories, bank accounts, invoices, projects, subscriptions, contracts, employees, payroll records, and reconciliations.",
   "It is a bookkeeping system and nothing else. Every write creates or edits a record in this organization's own books. No tool moves money: none of them initiates, authorizes or executes a payment, transfer, payout or trade, and the server cannot instruct any bank, card or payment provider — the only bank link is an optional, read-only Wise integration (wise_* tools) that reads balances and statements and can import them into the ledger. The Azure / GCP billing integrations are read-only too: they record which platform account is paid by which card or invoice and reconcile cloud invoices against existing ledger rows (vendor billing tools). Words like pay, payment, transfer, salary, reimbursement and advance always describe an entry being recorded, never money being sent.",
-  "The signed-in account may belong to multiple organizations.",
-  "At the start of each session, before calling any org-scoped tool, call list_organizations and ask the user which organization to work in.",
+  "The signed-in account may belong to multiple organizations. Tools act on the user's current organization (the one selected in the web app) unless you pass organizationId; every tool result says which organization it ran in. Do not ask the user which organization to use.",
+  "Pass organizationId (id or slug from list_organizations) only to act on another organization. When something the user names (a party, contract or project) is not found in the current organization, look for it in their other organizations (list_organizations, then retry with organizationId) and tell the user which organization the answer comes from.",
   "If list_organizations is empty, or the user says they were invited to an organization, call list_my_invitations and offer to accept the right one with accept_invitation after the user confirms — invitations are sent from the web app, and this is the only way to join an organization over MCP.",
-  "Then pass that value as organizationId on every subsequent tool call. Never guess the organization.",
-  "If a tool reports that the organization is ambiguous, stop and ask the user, then retry with organizationId.",
   "Before creating or editing a record that references another entity (categoryId, accountId, partyName/Id, projectId, contractId, subscriptionId), look the id up first with the relevant list_* tool (list_categories, list_bank_accounts, list_parties, list_projects, …) — never invent ids. Valid values for fixed fields are listed as enums in each tool's input schema.",
 ].join(" ");
 
@@ -157,6 +170,16 @@ const ALLOWED_ORIGINS = new Set(
     "https://codex.openai.com",
     "https://claude.ai",
     "https://claude.com",
+    // 其他常見的 agentic client（瀏覽器版或 webview 會帶 Origin 的那些）。
+    // 桌面 / CLI 版（Cursor、Codex CLI、Claude Code、Gemini CLI、Grok Bot）是 server 端
+    // 直接連，不帶 Origin，本來就不受這份清單影響。
+    "https://cursor.com",
+    "https://www.cursor.com",
+    "https://vscode.dev",
+    "https://insiders.vscode.dev",
+    "https://perplexity.ai",
+    "https://www.perplexity.ai",
+    "https://grok.com",
     ...(process.env.NODE_ENV === "production" ? [] : ["http://127.0.0.1:3000"]),
   ].map((u) => {
     try {
@@ -167,9 +190,25 @@ const ALLOWED_ORIGINS = new Set(
   }),
 );
 
+/**
+ * 本機 loopback（任何 port）：MCP Inspector 這類在使用者自己電腦上跑的瀏覽器工具。
+ * /mcp 只吃 Bearer token、不吃 cookie，放行 loopback 不會變成 CSRF；DNS rebinding
+ * 要防的是「外部網域假裝成本機」，而 Origin 是瀏覽器寫的，外部網頁偽造不出 localhost。
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  return url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+}
+
 export function isAllowedOrigin(origin: string | null): boolean {
   if (!origin) return true; // non-browser client
-  return ALLOWED_ORIGINS.has(origin);
+  return ALLOWED_ORIGINS.has(origin) || isLoopbackOrigin(origin);
 }
 
 export function corsHeaders(req: Request): Record<string, string> {
@@ -306,7 +345,7 @@ const OPENWORLD_OVERRIDES: Record<string, Partial<ToolAnnotations>> = {
   // (GET-only for this path), Wise transaction sync (GET-only) and Azure / GCP billing
   // sync (read-only allowlists); writes only our books.
   run_integration_sync: { openWorldHint: true },
-  // Dry run by default; send=true posts the recurring-expense recap to the org's
+  // Dry run by default; send=true posts the recurring-expense (scheduled vendor billing account) recap to the org's
   // Discord channel via its webhook (src/lib/billing-notify.ts).
   preview_billing_notifications: { openWorldHint: true },
 };
@@ -332,6 +371,8 @@ const IDEMPOTENT_OVERRIDES: Record<string, Partial<ToolAnnotations>> = {
   set_subscription_period: { idempotentHint: true },
   // Clears a flag to null; running it twice changes nothing the second time.
   unmark_accountant_notified: { idempotentHint: true },
+  // Replaces a transaction's whole allocation set; the same set lands the same rows.
+  set_payment_allocations: { idempotentHint: true },
 };
 
 // Human-readable tool titles (MCP `BaseMetadata.title`; required for the OpenAI
@@ -390,7 +431,7 @@ const TITLE_OVERRIDES: Record<string, string> = {
   unmark_accountant_notified: "Unmark as sent to the accountant",
 };
 
-function humanTitle(name: string): string {
+export function humanTitle(name: string): string {
   const override = TITLE_OVERRIDES[name];
   if (override) return override;
   const words = name.replaceAll("_", " ");
@@ -417,7 +458,7 @@ function clamp64(s: string): string {
 // ChatGPT only shows its account-linking UI when a tool declares this.
 const SECURITY_SCHEMES = [{ type: "oauth2", scopes: MCP_SCOPES }];
 
-function describeTool(name: string, t: ToolDef) {
+export function describeTool(name: string, t: ToolDef) {
   const annotations = toolAnnotations(name, t.annotations);
   const title = annotations.title ?? humanTitle(name);
   return {
@@ -442,62 +483,284 @@ function describeTool(name: string, t: ToolDef) {
 // Method handlers
 // ---------------------------------------------------------------------------
 
+export type ToolRunResult =
+  /** activityId：這次呼叫寫進 activity_log 的那一筆（有寫才有；站內 AI 的確認卡拿它做「復原」）。 */
+  | { ok: true; out: unknown; activityId?: number }
+  | { ok: false; error: string; code?: ToolRunErrorCode };
+
+/** Why a call never reached `execute` (REST maps these to HTTP status codes). */
+export type ToolRunErrorCode = "unknown_tool" | "forbidden";
+
+/**
+ * Tools an API key may not call at all: they act on the *user's* account
+ * (joining another organization), not on the key's organization.
+ */
+export const API_KEY_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
+  "list_my_invitations",
+  "accept_invitation",
+]);
+
+/** `[read]` tools (readOnlyHint) — the only ones a read-only API key may call. */
+export function isReadOnlyTool(name: string): boolean {
+  const tool = tools[name];
+  return Boolean(tool && toolAnnotations(name, tool.annotations).readOnlyHint);
+}
+
+/**
+ * Whether this caller may run the tool at all. OAuth MCP and the in-app AI see
+ * every tool; an API key loses the account-level tools, and a read-only key is
+ * limited to `[read]` tools.
+ */
+export function toolAllowedFor(name: string, ctx: ToolContext): boolean {
+  if (!tools[name]) return false;
+  if (!ctx.apiKey) return true;
+  if (API_KEY_EXCLUDED_TOOLS.has(name)) return false;
+  return ctx.apiKey.scope === "write" || isReadOnlyTool(name);
+}
+
+/** The tool names this caller may see / call, in registry order. */
+export function toolNamesFor(ctx: ToolContext): string[] {
+  return Object.keys(tools).filter((name) => toolAllowedFor(name, ctx));
+}
+
+/** API key calls: every call is logged (reads too), channel 'api', key name in the summary. */
+async function auditApiKeyCall(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext & { apiKey: NonNullable<ToolContext["apiKey"]> },
+  out: unknown,
+  error: string | null,
+): Promise<void> {
+  // undo_activity 自己寫操作紀錄（帶 undo_of），成功時不再多記一筆
+  if (error === null && SELF_LOGGING_TOOLS.has(name)) return;
+  try {
+    const audit = error === null ? deriveMcpAudit(name, out) : null;
+    const orgId = await resolveOrg(args, ctx).catch(() => ctx.apiKey.organizationId);
+    const action: ActivityAction = audit?.action ?? (isReadOnlyTool(name) ? "read" : "update");
+    const summary = error === null ? name : `${name}（失敗：${error.slice(0, 200)}）`;
+    await logApi({
+      orgId,
+      userId: ctx.userId,
+      keyName: ctx.apiKey.name,
+      action,
+      entityType: audit?.entityType ?? "tool",
+      entityId: audit?.entityId ?? null,
+      summary,
+      extra: { toolName: name },
+    });
+  } catch {
+    // ignore audit failures
+  }
+}
+
+/** 自己在 execute 裡寫操作紀錄的工具：handler 不再替它記，避免重複。 */
+const SELF_LOGGING_TOOLS: ReadonlySet<string> = new Set(["undo_activity"]);
+
+/** 自己寫操作紀錄的工具把新紀錄的 id 放在結果的 activityId。 */
+function selfLoggedActivityId(name: string, out: unknown): number | undefined {
+  if (!SELF_LOGGING_TOOLS.has(name) || !out || typeof out !== "object") return undefined;
+  const id = (out as { activityId?: unknown }).activityId;
+  return typeof id === "number" ? id : undefined;
+}
+
+/**
+ * Run one tool and write its best-effort audit entry. Shared by the MCP
+ * endpoint (channel "mcp"), the in-app AI assistant (channel "ai",
+ * src/lib/ai/engine.ts) and the REST API (src/app/api/v1), so every transport
+ * resolves the org, enforces API-key scope and logs writes the same way.
+ * A call carrying `ctx.apiKey` is always logged under channel "api".
+ * `summary` overrides the activity-log summary (default: the tool name).
+ */
+export async function runToolWithAudit(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+  channel: ToolCallChannel = "mcp",
+  summary?: string,
+): Promise<ToolRunResult> {
+  const started = Date.now();
+  const result = await runToolAndAudit(name, args, ctx, channel, summary);
+  // 功能使用紀錄（src/lib/usage/record.ts）：每次呼叫都記，讀取也算；只記名稱、成敗、耗時。
+  // 寫入排在回應之後，不影響這次呼叫。不存在的工具名稱不記（避免任意字串灌進統計）。
+  if (tools[name]) {
+    recordToolCall({
+      name,
+      userId: ctx.userId,
+      channel: ctx.apiKey ? "api" : channel,
+      ok: result.ok,
+      durationMs: Date.now() - started,
+      resolveOrg: () => resolveOrg(args, ctx).catch(() => ctx.apiKey?.organizationId ?? null),
+    });
+  }
+  return result;
+}
+
+async function runToolAndAudit(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+  channel: ToolCallChannel,
+  summary?: string,
+): Promise<ToolRunResult> {
+  const tool = tools[name];
+  if (!tool) return { ok: false, error: `Unknown tool: ${name}`, code: "unknown_tool" };
+  const apiKey = ctx.apiKey;
+  // An API-key call is logged exactly once per call (reads, refusals and failures included).
+  const auditKey = (out: unknown, error: string | null) =>
+    apiKey ? auditApiKeyCall(name, args, { ...ctx, apiKey }, out, error) : Promise.resolve();
+
+  if (!toolAllowedFor(name, ctx)) {
+    const reason = refusalReason(name);
+    await auditKey(undefined, `refused: ${reason}`);
+    return { ok: false, error: reason, code: "forbidden" };
+  }
+  let out: unknown;
+  try {
+    out = await tool.execute(args, ctx);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await auditKey(undefined, message);
+    return { ok: false, error: message };
+  }
+  let activityId: number | null | undefined = selfLoggedActivityId(name, out);
+  if (apiKey) await auditKey(out, null);
+  else activityId ??= await auditToolWrite(name, args, ctx, channel, out, summary);
+  return typeof activityId === "number" ? { ok: true, out, activityId } : { ok: true, out };
+}
+
+function refusalReason(name: string): string {
+  return API_KEY_EXCLUDED_TOOLS.has(name)
+    ? `${name} acts on a user account and is not available to API keys.`
+    : `${name} is not a [read] tool; this API key is read-only. Create a read-write key to call it.`;
+}
+
+/** Best-effort audit log for writes over OAuth MCP / the in-app AI (never affects the response). Returns the activity id. */
+async function auditToolWrite(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+  channel: ToolCallChannel,
+  out: unknown,
+  summary?: string,
+): Promise<number | null> {
+  const audit = deriveMcpAudit(name, out);
+  if (!audit) return null;
+  try {
+    const orgId = await resolveOrg(
+      audit.organizationId ? { organizationId: audit.organizationId } : args,
+      ctx,
+    );
+    const label = summary ?? name;
+    const extra = { toolName: name };
+    if (channel === "line" || channel === "whatsapp") {
+      return await logChat({
+        channel,
+        orgId,
+        userId: ctx.userId,
+        action: audit.action,
+        entityType: audit.entityType,
+        entityId: audit.entityId,
+        summary: label,
+        extra,
+      });
+    }
+    const log = channel === "ai" ? logAi : logMcp;
+    return await log(orgId, ctx.userId, audit.action, audit.entityType, audit.entityId, label, extra);
+  } catch {
+    // ignore audit failures
+    return null;
+  }
+}
+
+/** 每個 tools/call 結果帶的組織（_meta["pathors/organization"]）。 */
+export type ToolCallOrg = OrgSummary;
+
+/** 依這次呼叫的參數找出它跑在哪個組織；不屬於任何組織（例如 list_organizations 時還沒加入）回 null。 */
+export type ToolCallOrgResolver = (args: Record<string, unknown>, ctx: ToolContext) => Promise<ToolCallOrg | null>;
+
+/** 正式版：跟工具本身一樣用 resolveOrg（args.organizationId → ?org → 目前的組織）。 */
+async function defaultToolCallOrg(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolCallOrg | null> {
+  return getOrgSummary(await resolveOrg(args, ctx));
+}
+
+/**
+ * 同一個 request（含 batch）裡同一個 organizationId 只查一次。查失敗（沒組織、不是成員）回 null：
+ * 工具本身會回它自己的錯誤，_meta 不該讓整個結果失敗。
+ */
+function cachedOrgResolver(resolve: ToolCallOrgResolver): ToolCallOrgResolver {
+  const cache = new Map<string, Promise<ToolCallOrg | null>>();
+  return (args, ctx) => {
+    const requested = typeof args.organizationId === "string" ? args.organizationId : "";
+    let hit = cache.get(requested);
+    if (!hit) {
+      hit = resolve(args, ctx).catch(() => null);
+      cache.set(requested, hit);
+    }
+    return hit;
+  };
+}
+
+/** 把組織附到 tools/call 結果：_meta 一份給 client，最後一個 text 給模型看（structuredContent 不動）。 */
+export function withOrgMeta<T extends { content: { type: string; text: string }[]; _meta?: Record<string, unknown> }>(
+  result: T,
+  org: ToolCallOrg | null,
+): T {
+  if (!org) return result;
+  return {
+    ...result,
+    content: [...result.content, { type: "text", text: `Organization: ${org.name}` }],
+    _meta: { ...result._meta, "pathors/organization": { id: org.id, name: org.name, slug: org.slug } },
+  };
+}
+
 async function handleToolCall(
   id: JsonRpcId,
   params: Record<string, unknown> | undefined,
   ctx: ToolContext,
+  orgOf: ToolCallOrgResolver,
 ): Promise<object> {
   const name = params?.name as string | undefined;
   const args = (params?.arguments as Record<string, unknown>) ?? {};
   const tool = name ? tools[name] : undefined;
-  if (!tool) {
+  if (!name || !tool) {
     return ok(id, {
       content: [{ type: "text", text: `Unknown tool: ${name}` }],
       isError: true,
     });
   }
-  try {
-    const out = await tool.execute(args, ctx);
-    // Best-effort audit log for MCP writes (never affects the response).
-    const audit = name ? deriveMcpAudit(name, out) : null;
-    if (audit) {
-      try {
-        const orgId = await resolveOrg(
-          audit.organizationId ? { organizationId: audit.organizationId } : args,
-          ctx,
-        );
-        await logMcp(orgId, ctx.userId, audit.action, audit.entityType, audit.entityId, name);
-      } catch {
-        // ignore audit failures
-      }
-    }
-    // A declared outputSchema is a promise that `structuredContent` matches it,
-    // so only emit it for tools that opted in with an object-shaped schema. The
-    // JSON text block stays either way (MCP's recommended back-compat shape).
-    const structured =
-      tool.outputSchema && out && typeof out === "object" && !Array.isArray(out)
-        ? { structuredContent: out as Record<string, unknown> }
-        : {};
+  const result = await runToolWithAudit(name, args, ctx, "mcp");
+  if (!result.ok) {
     return ok(id, {
-      ...structured,
-      content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
-    });
-  } catch (err) {
-    return ok(id, {
-      content: [
-        {
-          type: "text",
-          text: `Error: ${err instanceof Error ? err.message : String(err)}`,
-        },
-      ],
+      content: [{ type: "text", text: `Error: ${result.error}` }],
       isError: true,
     });
   }
+  // 跑完才查組織：accept_invitation 這類呼叫之前還沒有組織。
+  const org = await orgOf(args, ctx);
+  const out = result.out;
+  // A declared outputSchema is a promise that `structuredContent` matches it,
+  // so only emit it for tools that opted in with an object-shaped schema. The
+  // JSON text block stays either way (MCP's recommended back-compat shape).
+  const structured =
+    tool.outputSchema && out && typeof out === "object" && !Array.isArray(out)
+      ? { structuredContent: out as Record<string, unknown> }
+      : {};
+  return ok(
+    id,
+    withOrgMeta(
+      {
+        ...structured,
+        content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+      },
+      org,
+    ),
+  );
 }
 
 async function handleMessage(
   msg: JsonRpcMessage,
   ctx: ToolContext,
+  orgOf: ToolCallOrgResolver,
 ): Promise<object | null> {
   const id = msg.id ?? null;
   const isNotification = msg.id === undefined || msg.id === null;
@@ -530,11 +793,11 @@ async function handleMessage(
 
     case "tools/list":
       return ok(id, {
-        tools: Object.entries(tools).map(([name, t]) => describeTool(name, t)),
+        tools: toolNamesFor(ctx).map((name) => describeTool(name, tools[name])),
       });
 
     case "tools/call":
-      return handleToolCall(id, msg.params, ctx);
+      return handleToolCall(id, msg.params, ctx, orgOf);
 
     default:
       if (isNotification) return null;
@@ -548,7 +811,9 @@ async function handleMessage(
 
 export async function handleMcpRequest(
   req: Request,
-  session: { userId: string },
+  session: { userId: string; apiKey?: ToolContext["apiKey"] },
+  /** 測試用：換掉「這次呼叫跑在哪個組織」的查詢（正式版查 DB）。 */
+  opts: { toolCallOrg?: ToolCallOrgResolver } = {},
 ): Promise<Response> {
   const cors = corsHeaders(req);
 
@@ -599,17 +864,22 @@ export async function handleMcpRequest(
   // Optional per-connection org pin: /mcp?org=<id-or-slug>. Lets a
   // multi-org user run one connection per org. Validated in resolveOrgId.
   const orgHint = new URL(req.url).searchParams.get("org") ?? undefined;
-  const ctx: ToolContext = { userId: session.userId, orgHint };
+  // An API key is pinned to its own organization; ?org can't move it elsewhere.
+  const ctx: ToolContext = session.apiKey
+    ? { userId: session.userId, apiKey: session.apiKey }
+    : { userId: session.userId, orgHint };
+
+  const orgOf = cachedOrgResolver(opts.toolCallOrg ?? defaultToolCallOrg);
 
   if (Array.isArray(body)) {
     const responses = (
-      await Promise.all(body.map((m) => handleMessage(m as JsonRpcMessage, ctx)))
+      await Promise.all(body.map((m) => handleMessage(m as JsonRpcMessage, ctx, orgOf)))
     ).filter((r): r is object => r !== null);
     if (responses.length === 0) return new Response(null, { status: 202, headers: cors });
     return Response.json(responses, { headers: cors });
   }
 
-  const res = await handleMessage(body as JsonRpcMessage, ctx);
+  const res = await handleMessage(body as JsonRpcMessage, ctx, orgOf);
   if (!res) return new Response(null, { status: 202, headers: cors });
   return Response.json(res, { headers: cors });
 }

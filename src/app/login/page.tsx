@@ -8,13 +8,14 @@ import { toast } from "sonner";
 import { Mail } from "lucide-react";
 import { authClient, signIn } from "@/lib/auth-client";
 import { Button } from "@/components/ui/button";
+import { GlowButton } from "@/components/ds/glow-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useHydrated } from "@/hooks/use-hydrated";
 import { AuthShell } from "@/components/auth/auth-shell";
 import { formText } from "@/components/auth/form-text";
 import { afterSsoLookup, type AfterSsoLookupNote, type SsoLookupResult } from "./sso-lookup";
-import { authPageHref, resolveRedirectTarget } from "./redirect-target";
+import { authPageHref, postSignInTarget, resolveRedirectTarget } from "./redirect-target";
 import { loginNotice } from "./login-notice";
 
 function GoogleIcon() {
@@ -108,7 +109,7 @@ function SignInMethods() {
     // Failed to fetch，按鈕永遠卡在 submitting、OAuth 斷掉。Google / SSO 沒這問題
     // 是因為它們走整頁跳轉。所以這裡只用 email 登入「建立 session」，成功後由我們
     // 自己做整頁導頁——top-level navigation 跟著 302 到 claude.ai 不受 CORS 限制。
-    const { error } = await signIn.email({ email, password: formText(form, "password") });
+    const { data, error } = await signIn.email({ email, password: formText(form, "password") });
     if (error) {
       setPending(false);
       // 401 一律講「email 或密碼不正確」，不區分哪一個錯 —— 分開講就成了帳號探測。
@@ -117,14 +118,19 @@ function SignInMethods() {
       );
       return;
     }
-    // session 已建立，整頁導去 redirectTo（可能是 MCP authorize，會再 302 去 claude.ai）。
-    globalThis.location.href = redirectTo;
+    // session 已建立，整頁導去下一站。
+    // 被 MCP OAuth 帶進來時，better-auth mcp plugin 的 after hook 會在這次登入的回應裡
+    // 直接發好 code，伺服器把那個 302 改成 { redirect: true, url }（src/lib/auth-redirect.ts），
+    // better-auth client 已經導去 client 的 redirect_uri 了——這裡別再蓋成 redirectTo，
+    // 否則會多發一次 code、把第一張晾在那裡。其他情況照舊導去 redirectTo
+    // （可能是 MCP authorize，它會再 302 去 claude.ai，top-level 導航不受 CORS／form-action 影響）。
+    globalThis.location.href = postSignInTarget(data, redirectTo);
   }
 
   if (step === "password") {
     return (
       <form method="post" onSubmit={onPassword} className="space-y-4">
-        <div className="flex items-center gap-2.5 rounded-lg border bg-muted/40 px-3 py-2.5 text-sm">
+        <div className="flex items-center gap-2.5 rounded-md border bg-muted/40 px-3 py-2.5 text-sm">
           <Mail className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate">{email}</span>
           <input type="hidden" name="email" value={email} />
@@ -164,9 +170,9 @@ function SignInMethods() {
             autoFocus
           />
         </div>
-        <Button type="submit" className="h-11 w-full" disabled={pending || !hydrated}>
+        <GlowButton type="submit" className="h-11 w-full" disabled={pending || !hydrated}>
           {pending ? t("password.submitting") : t("password.submit")}
-        </Button>
+        </GlowButton>
         <p className="text-center text-sm">
           <Link
             href={authPageHref("/signup", params, { email })}
@@ -207,9 +213,9 @@ function SignInMethods() {
             placeholder={t("email.placeholder")}
           />
         </div>
-        <Button type="submit" className="h-11 w-full" disabled={pending || !hydrated}>
+        <GlowButton type="submit" className="h-11 w-full" disabled={pending || !hydrated}>
           {pending ? t("email.checking") : t("email.continue")}
-        </Button>
+        </GlowButton>
       </form>
 
       <div className="flex items-center gap-3">

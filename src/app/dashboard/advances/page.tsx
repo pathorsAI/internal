@@ -7,13 +7,8 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { StatCard } from "@/components/ds/stat-card";
+import { Amount } from "@/components/amount";
 import {
   Table,
   TableBody,
@@ -23,9 +18,9 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { EmptyRow } from "@/components/empty-state";
-import { tableEdgePadding } from "@/components/table-card";
+import { TableCard } from "@/components/table-card";
 import { listOutstandingAdvances, listBankAccounts } from "@/db/queries";
-import { formatCurrency, formatDate } from "@/lib/format";
+import { formatDate } from "@/lib/format";
 import { RecordReimbursementDialog } from "./record-reimbursement-dialog";
 import { requireOrg } from "@/lib/session";
 import { groupAccountsByEmployee, listEmployeeAccounts } from "@/db/employee-accounts";
@@ -77,102 +72,111 @@ export default async function AdvancesPage() {
             </TooltipProvider>
           </span>
         }
-        description={t("description")}
       />
 
-      {byPayee.length > 0 ? (
-        <Card className="mb-4">
-          <CardHeader className="pb-2">
-            <CardDescription>{t("byPayee.title")}</CardDescription>
-          </CardHeader>
-          <CardContent className={`p-0 ${tableEdgePadding}`}>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t("columns.payer")}</TableHead>
-                  <TableHead className="text-right">{t("byPayee.count")}</TableHead>
-                  <TableHead className="text-right">{t("columns.amount")}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {byPayee.map((g) => (
-                  <TableRow key={g.key}>
-                    <TableCell className="font-medium">
-                      <PayeeName kind={g.kind} name={g.name ?? t("byPayee.unassigned")} />
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums text-muted-foreground">{g.count}</TableCell>
-                    <TableCell className="text-right font-medium tabular-nums">
-                      {g.totals.map((m) => formatCurrency(m.amount, m.currency)).join(" + ")}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </CardContent>
-        </Card>
-      ) : null}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard
+          label={t("card.totalLabel")}
+          value={total}
+          currency="TWD"
+          hint={t("card.count", { count: rows.length })}
+        />
+      </div>
 
-      <Card>
-        <CardHeader className="pb-2">
-          <CardDescription>{t("card.totalLabel")}</CardDescription>
-          <CardTitle className="text-2xl tabular-nums">{formatCurrency(total, "TWD")}</CardTitle>
-        </CardHeader>
-        <CardContent className={`p-0 ${tableEdgePadding}`}>
+      {byPayee.length > 0 ? (
+        <TableCard title={t("byPayee.title")} className="mt-4">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>{t("columns.date")}</TableHead>
                 <TableHead>{t("columns.payer")}</TableHead>
-                <TableHead>{t("columns.vendorPurpose")}</TableHead>
-                <TableHead>{t("columns.category")}</TableHead>
+                <TableHead className="text-right">{t("byPayee.count")}</TableHead>
                 <TableHead className="text-right">{t("columns.amount")}</TableHead>
-                <TableHead className="text-right">{t("columns.action")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.length === 0 ? (
-                <EmptyRow colSpan={6} message={t("empty")} />
-              ) : (
-                rows.map((r) => (
-                  <TableRow key={r.id}>
-                    <TableCell className="whitespace-nowrap text-muted-foreground">
-                      {formatDate(r.txnDate)}
-                    </TableCell>
-                    <TableCell className="font-medium">
-                      <PayeeName kind={r.settleKind} name={r.settleName ?? "—"} />
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {r.vendorName ?? "—"}
-                      {r.description ? `(${r.description})` : ""}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">{r.categoryName ?? "—"}</TableCell>
-                    <TableCell className="text-right font-medium tabular-nums">
-                      {formatCurrency(r.amount, r.currency ?? "TWD")}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <RecordReimbursementDialog
-                        advance={{
-                          id: r.id,
-                          settleName: r.settleName ?? "",
-                          settleKind: r.settleKind,
-                          amount: r.amount ?? "0",
-                          currency: r.currency ?? "TWD",
-                          vendorName: r.vendorName ?? "",
-                        }}
-                        accounts={accountOpts}
-                        employeeAccounts={(r.settleKind !== "employee" || r.settleEmployeeId == null
-                          ? []
-                          : (accountsByEmployee.get(r.settleEmployeeId) ?? [])
-                        ).filter((a) => a.isActive)}
-                      />
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
+              {byPayee.map((g) => (
+                <TableRow key={g.key}>
+                  <TableCell className="font-medium">
+                    <PayeeName kind={g.kind} name={g.name ?? t("byPayee.unassigned")} />
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums text-muted-foreground">{g.count}</TableCell>
+                  <TableCell className="text-right font-medium">
+                    {g.totals.map((m, i) => (
+                      <span key={m.currency}>
+                        {i > 0 ? " + " : null}
+                        <Amount value={m.amount} currency={m.currency} kind="neutral" />
+                      </span>
+                    ))}
+                  </TableCell>
+                </TableRow>
+              ))}
             </TableBody>
           </Table>
-        </CardContent>
-      </Card>
+        </TableCard>
+      ) : null}
+
+      <TableCard className="mt-4">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{t("columns.date")}</TableHead>
+              <TableHead>{t("columns.payer")}</TableHead>
+              <TableHead>{t("columns.vendorPurpose")}</TableHead>
+              <TableHead>{t("columns.category")}</TableHead>
+              <TableHead className="text-right">{t("columns.amount")}</TableHead>
+              <TableHead className="text-right">{t("columns.action")}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.length === 0 ? (
+              <EmptyRow colSpan={6} message={t("empty")} />
+            ) : (
+              rows.map((r) => (
+                <TableRow key={r.id}>
+                  <TableCell className="whitespace-nowrap text-muted-foreground">
+                    {formatDate(r.txnDate)}
+                  </TableCell>
+                  <TableCell className="font-medium">
+                    <PayeeName kind={r.settleKind} name={r.settleName ?? "—"} />
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex min-w-0 flex-col">
+                      <span className="truncate">{r.vendorName ?? "—"}</span>
+                      {r.description ? (
+                        <span className="truncate text-xs text-muted-foreground">
+                          {r.description}
+                        </span>
+                      ) : null}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">{r.categoryName ?? "—"}</TableCell>
+                  <TableCell className="text-right font-medium">
+                    {/* 未還金額是欠員工的餘額，不帶正負號 */}
+                    <Amount value={r.amount ?? 0} currency={r.currency ?? "TWD"} kind="neutral" />
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <RecordReimbursementDialog
+                      advance={{
+                        id: r.id,
+                        settleName: r.settleName ?? "",
+                        settleKind: r.settleKind,
+                        amount: r.amount ?? "0",
+                        currency: r.currency ?? "TWD",
+                        vendorName: r.vendorName ?? "",
+                      }}
+                      accounts={accountOpts}
+                      employeeAccounts={(r.settleKind !== "employee" || r.settleEmployeeId == null
+                        ? []
+                        : (accountsByEmployee.get(r.settleEmployeeId) ?? [])
+                      ).filter((a) => a.isActive)}
+                    />
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </TableCard>
     </>
   );
 }

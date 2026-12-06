@@ -1,8 +1,6 @@
 import type { Dictionary } from "./dictionary";
 
 const dashboard = {
-  title: { "zh-TW": "總覽", en: "Overview" },
-  description: { "zh-TW": "收支與財務概況", en: "Ledger and financial summary" },
   currency: {
     TWD: { "zh-TW": "台幣", en: "TWD" },
     USD: { "zh-TW": "美金", en: "USD" },
@@ -11,11 +9,6 @@ const dashboard = {
     bank: { "zh-TW": "銀行", en: "Bank" },
     wise: { "zh-TW": "Wise / 虛擬", en: "Wise / virtual" },
     cash: { "zh-TW": "現金", en: "Cash" },
-  },
-  connectClaude: {
-    title: { "zh-TW": "用 Claude 直接查帳、記帳", en: "Use internal from Claude" },
-    body: { "zh-TW": "連接後在 Claude 裡就能查交易、建合約和請款項目。", en: "Connect once, then look up transactions, create contracts and billing items right from Claude." },
-    dismiss: { "zh-TW": "關閉", en: "Dismiss" },
   },
   stats: {
     income: { "zh-TW": "收入", en: "Income" },

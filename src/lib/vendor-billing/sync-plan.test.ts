@@ -26,11 +26,27 @@ describe("cost lines", () => {
   });
   test("duplicate keys are summed (one upsert row per key)", () => {
     const rows = aggregateCostLines([
-      { month: "2026-09-01", resourceExternalId: "", resourceName: UNALLOCATED_LABEL, service: "", amount: -12, currency: "TWD" },
-      { month: "2026-09-01", resourceExternalId: "", resourceName: UNALLOCATED_LABEL, service: "", amount: -3.5, currency: "TWD" },
-      { month: "2026-09-01", resourceExternalId: "aaa", resourceName: "x", service: "VM", amount: 10, currency: "TWD" },
+      { month: "2026-09-01", resourceExternalId: "", resourceName: UNALLOCATED_LABEL, service: "", amount: -12, grossAmount: -12, promotionCredit: 0, currency: "TWD" },
+      { month: "2026-09-01", resourceExternalId: "", resourceName: UNALLOCATED_LABEL, service: "", amount: -3.5, grossAmount: -1.5, promotionCredit: -2, currency: "TWD" },
+      { month: "2026-09-01", resourceExternalId: "aaa", resourceName: "x", service: "VM", amount: 10, grossAmount: 10, promotionCredit: 0, currency: "TWD" },
     ]);
     expect(rows).toHaveLength(2);
     expect(rows[0].amount).toBe(-15.5);
+    expect(rows[0].grossAmount).toBe(-13.5);
+    expect(rows[0].promotionCredit).toBe(-2);
+  });
+});
+
+describe("invoice window reaches back to open invoices", () => {
+  test("uses the oldest unsettled invoice when older than the normal window", async () => {
+    const { invoiceWindowStart, isSettledInvoiceStatus } = await import("./sync-plan");
+    expect(invoiceWindowStart("2026-09-10", "2026-09-09")).toBe("2026-07-26");
+    expect(invoiceWindowStart("2026-09-10", "2026-12-01")).toBe("2026-09-10");
+    expect(invoiceWindowStart("2026-09-10", null)).toBe("2026-09-10");
+    expect(isSettledInvoiceStatus("Paid")).toBe(true);
+    expect(isSettledInvoiceStatus("Void")).toBe(true);
+    expect(isSettledInvoiceStatus("OverDue")).toBe(false);
+    expect(isSettledInvoiceStatus("Due")).toBe(false);
+    expect(isSettledInvoiceStatus(null)).toBe(false);
   });
 });

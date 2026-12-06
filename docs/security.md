@@ -166,6 +166,27 @@ how often one recipient can be emailed, and that limit is stored in the database
 - MCP tools follow the same organization scoping and owner/admin checks as the web app, and
   every write lands in `activity_log`. No tool moves money; the Wise integration is
   read-only.
+- Redirect URIs are not allow-listed by host. Dynamic registration accepts any
+  `redirect_uris` except `javascript:`, `data:` and `vbscript:` (better-auth's check), and
+  authorize only redirects to a URI that exactly matches one the client registered. That is
+  what lets loopback CLIs on any port (`http://127.0.0.1:*`, `http://localhost:*`,
+  `http://[::1]:*`), web clients (claude.ai, chatgpt.com, cursor.com, vscode.dev,
+  perplexity.ai, grok.com…) and native-app schemes (`cursor://`, `vscode://`,
+  `vscode-insiders://`, `windsurf://`) connect without a code change.
+- `/mcp` checks the browser `Origin` (DNS-rebinding defence). Requests without one (how
+  desktop and CLI clients connect) pass. Browser origins allowed: this deployment, the
+  common agentic web apps listed in `src/lib/mcp/handler.ts`, and loopback on any port.
+  `/mcp` authenticates with a Bearer token only, so allowing an origin does not enable
+  CSRF.
+- A POST under `/api/auth/*` is never answered with a redirect that leaves the site.
+  better-auth's MCP plugin turns the sign-in response itself into a 302 to the client's
+  `redirect_uri` when the user arrived from `/api/auth/mcp/authorize`. Chrome applies
+  CSP `form-action` to every redirect hop after a form submission (for example
+  `www.cursor.com` → `cursor.com` → `http://localhost:18787`), and `fetch` hits CORS on the
+  same hop. `src/lib/auth-redirect.ts` turns those responses into a 200: an HTML page with a
+  meta refresh for navigations, or `{ "redirect": true, "url": … }` for `fetch`, which the
+  better-auth client follows with a top-level navigation. That is why `form-action` can
+  stay `'self'`.
 - See [`mcp.md`](mcp.md) for the tool list.
 
 ## HTTP security headers

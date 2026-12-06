@@ -4,7 +4,31 @@ import { getDb } from "./index";
 import { nextChargeDate, todayStr } from "@/lib/mcp/shared";
 import { periodRange, type LedgerTransaction } from "@/lib/recurring-expenses";
 import { settleKindOf } from "@/lib/advance-payee";
+import { getOrgTaxSetting } from "./org-tax";
+import {
+  billingItemCollected,
+  contractCollected,
+  subscriptionPeriodCollected,
+  type Collected,
+} from "./allocations";
+import {
+  effectiveTaxSetting,
+  taxedAmount,
+  taxedAmountOrNull,
+  collectionProgress,
+} from "@/lib/tax-amounts";
+import type { AmountBasis, TaxSetting, TaxTreatment } from "@/lib/tax-treatment";
 import { monthWindow, shiftMonth, yearMonthIn } from "@/lib/spend-trend";
+import { projectChildStatuses } from "@/lib/linking/hints";
+import { deriveProjectStatus } from "@/lib/linking/project-status";
+import {
+  belongsToProject,
+  linkedExpenseTwd,
+  linkedIncomeTwd,
+  projectLinkedTransactions,
+  projectTransactionIds,
+} from "./project-links";
+import { PENDING_REVIEW_REASONS } from "@/lib/linking/match";
 import {
   transactions,
   categories,
@@ -24,8 +48,7 @@ import {
   billingItems,
   activityLog,
   employeeBankAccounts,
-  recurringExpenses,
-  paymentMethods,
+  vendorInvoices,
 } from "./schema";
 import {
   oauthApplication,
@@ -88,7 +111,31 @@ export type TxnFilters = {
   partyId?: number | "none";
   /** 只看指定的交易 id（Discord 通知連結用）；仍受 organization 範圍限制。 */
   ids?: number[];
+  /** 只看待連結（review_reason 在 PENDING_REVIEW_REASONS 裡；跟 needsReview 分開）。 */
+  pendingLink?: boolean;
+  /** 文字搜尋：說明、銀行備註、銀行參考號、對象名稱（不分大小寫、部分符合）。 */
+  q?: string;
 };
+
+/** ILIKE 的樣式：% 與 _ 是萬用字元，使用者打的要跳脫。 */
+const LIKE_ESCAPE = String.raw`\$&`;
+
+export function likePattern(q: string): string {
+  return `%${q.replaceAll(/[\\%_]/g, LIKE_ESCAPE)}%`;
+}
+
+/** 收支紀錄的文字搜尋（說明、銀行備註、參考號、對象名稱）。count 沒有 join parties，所以對象用子查詢。 */
+function txnTextFilter(q: string | undefined) {
+  const text = q?.trim();
+  if (!text) return undefined;
+  const pattern = likePattern(text);
+  return or(
+    sql`${transactions.description} ILIKE ${pattern}`,
+    sql`${transactions.bankMemo} ILIKE ${pattern}`,
+    sql`${transactions.bankRef} ILIKE ${pattern}`,
+    sql`EXISTS (SELECT 1 FROM ${parties} WHERE ${parties.id} = ${transactions.partyId} AND ${parties.name} ILIKE ${pattern})`,
+  );
+}
 
 /** id 篩選："none" = 沒有指定（IS NULL），數字 = 等於，沒給 = 不篩。 */
 function idFilter(column: typeof transactions.categoryId | typeof transactions.partyId, v?: number | "none") {
@@ -98,7 +145,7 @@ function idFilter(column: typeof transactions.categoryId | typeof transactions.p
 
 // 收支紀錄列表與筆數共用的 where（篩選條件的 single source of truth）
 function txnWhere(orgId: string, filters: TxnFilters) {
-  const { book, categoryId, accountId, projectId, period, needsReview, partyId, ids } = filters;
+  const { book, categoryId, accountId, projectId, period, needsReview, partyId, ids, pendingLink, q } = filters;
   return and(
     eq(transactions.organizationId, orgId),
     book ? eq(transactions.book, book) : undefined,
@@ -109,11 +156,14 @@ function txnWhere(orgId: string, filters: TxnFilters) {
           eq(transactions.toAccountId, accountId),
         )
       : undefined,
-    projectId ? eq(transactions.projectId, projectId) : undefined,
+    // 專案篩選跟專案損益同一套歸屬：直接標專案，或經由合約 / 訂閱 / 請款項連到專案都算。
+    projectId ? inArray(transactions.id, projectTransactionIds(orgId, projectId)) : undefined,
     idFilter(transactions.partyId, partyId),
     period ? sql`to_char(${transactions.txnDate}, 'YYYY-MM') = ${period}` : undefined,
     needsReview === undefined ? undefined : eq(transactions.needsReview, needsReview),
     ids && ids.length > 0 ? inArray(transactions.id, ids) : undefined,
+    pendingLink ? inArray(transactions.reviewReason, [...PENDING_REVIEW_REASONS]) : undefined,
+    txnTextFilter(q),
     isNull(transactions.deletedAt),
   );
 }
@@ -181,6 +231,8 @@ export async function listTransactions(
       externalSource: transactions.externalSource,
       externalRef: transactions.externalRef,
       externalMeta: transactions.externalMeta,
+      bankMemo: transactions.bankMemo,
+      bankRef: transactions.bankRef,
     })
     .from(transactions)
     .leftJoin(categories, eq(categories.id, transactions.categoryId))
@@ -559,6 +611,10 @@ export type TxnDocument = {
   contentType: string | null;
   r2Key: string;
   uploadedAt: string;
+  /** 從哪裡上傳的（web／line／whatsapp／mcp；舊資料是 null）。 */
+  source: string | null;
+  /** 上傳的人（聊天收件匣的檔案才有）。 */
+  uploadedByName: string | null;
 };
 
 // 一批交易的憑證 / 相關證明，回傳以 transactionId 分組的 Map
@@ -579,8 +635,11 @@ export async function listDocumentsForTransactions(
       contentType: documents.contentType,
       r2Key: documents.r2Key,
       uploadedAt: documents.uploadedAt,
+      source: documents.source,
+      uploadedByName: user.name,
     })
     .from(documents)
+    .leftJoin(user, eq(user.id, documents.uploadedBy))
     .where(
       and(
         eq(documents.organizationId, orgId),
@@ -1156,14 +1215,13 @@ export async function listPayslipRecords(orgId: string, limit = 200) {
 
 // ---- 客戶營運（專案 / 訂閱 / 合約）----
 
-// 收支以 TWD 為主（amount_twd 缺值時退回 amount）做單一幣別彙總，報表用。
-const incomeTwd = sql<string>`coalesce(sum(coalesce(${transactions.amountTwd}, ${transactions.amount})) filter (where ${transactions.type} = 'income'), 0)`;
-const expenseTwd = sql<string>`coalesce(sum(coalesce(${transactions.amountTwd}, ${transactions.amount})) filter (where ${transactions.type} in ('expense','advance')), 0)`;
-
-// 專案清單，附帶以 TWD 彙總的收入 / 支出（per-project P&L）。
+// 專案清單，附帶以 TWD 彙總的收入 / 支出（per-project P&L）與推導狀態。
+// 歸屬定義見 src/db/project-links.ts：交易直接標專案，或經由合約 / 訂閱 / 請款項連到專案都算，
+// 同一筆交易對同一個專案只算一次。
 export async function listProjects(orgId: string) {
   const db = getDb();
   const client = aliasedTable(parties, "client_party");
+  const plt = projectLinkedTransactions(orgId);
   const rows = await db
     .select({
       id: projects.id,
@@ -1172,23 +1230,64 @@ export async function listProjects(orgId: string) {
       description: projects.description,
       clientPartyId: projects.clientPartyId,
       clientName: client.name,
-      income: incomeTwd,
-      expense: expenseTwd,
+      income: linkedIncomeTwd(plt),
+      expense: linkedExpenseTwd(plt),
     })
     .from(projects)
     .leftJoin(client, eq(client.id, projects.clientPartyId))
-    .leftJoin(
-      transactions,
-      and(eq(transactions.projectId, projects.id), isNull(transactions.deletedAt)),
-    )
+    .leftJoin(plt, belongsToProject(plt, projects.id))
     .where(and(eq(projects.organizationId, orgId), isNull(projects.deletedAt)))
     .groupBy(projects.id, client.name)
     .orderBy(desc(projects.createdAt));
+  const children = await projectChildStatuses(
+    db,
+    orgId,
+    rows.map((r) => r.id),
+  );
   return rows.map((r) => {
     const income = Number(r.income);
     const expense = Number(r.expense);
-    return { ...r, income, expense, net: income - expense };
+    const ch = children.get(r.id) ?? { contractStatuses: [], subscriptionStatuses: [] };
+    const derivedStatus = deriveProjectStatus({ manualStatus: r.status, ...ch });
+    return {
+      ...r,
+      income,
+      expense,
+      net: income - expense,
+      derivedStatus,
+      /** 合約都結束了、還沒封存 → 提示可以結案 */
+      readyToClose: derivedStatus === "completed",
+      contractCount: ch.contractStatuses.length,
+      subscriptionCount: ch.subscriptionStatuses.length,
+    };
   });
+}
+
+export type ProjectListRow = Awaited<ReturnType<typeof listProjects>>[number];
+
+// 還沒歸到任何專案的合約（專案頁「未歸類的合約」）。不自動指派，由人逐筆決定。
+export async function listUnassignedContracts(orgId: string) {
+  const db = getDb();
+  return db
+    .select({
+      id: contracts.id,
+      title: contracts.title,
+      customerPartyId: contracts.customerPartyId,
+      customerName: parties.name,
+      status: contracts.status,
+      amount: contracts.amount,
+      currency: contracts.currency,
+    })
+    .from(contracts)
+    .leftJoin(parties, eq(parties.id, contracts.customerPartyId))
+    .where(
+      and(
+        eq(contracts.organizationId, orgId),
+        isNull(contracts.projectId),
+        isNull(contracts.deletedAt),
+      ),
+    )
+    .orderBy(desc(contracts.createdAt));
 }
 
 export async function getProject(orgId: string, id: number) {
@@ -1225,6 +1324,11 @@ function subscriptionRows(db: ReturnType<typeof getDb>) {
       endDate: subscriptions.endDate,
       status: subscriptions.status,
       note: subscriptions.note,
+      /** 訂閱自己存的稅別（NULL＝沿用）；編輯表單回填用。有效稅別另外算。 */
+      ownTaxTreatment: subscriptions.taxTreatment,
+      ownAmountBasis: subscriptions.amountBasis,
+      contractTaxTreatment: contracts.taxTreatment,
+      contractAmountBasis: contracts.amountBasis,
     })
     .from(subscriptions)
     .leftJoin(parties, eq(parties.id, subscriptions.customerPartyId))
@@ -1232,10 +1336,36 @@ function subscriptionRows(db: ReturnType<typeof getDb>) {
     .leftJoin(contracts, eq(contracts.id, subscriptions.contractId));
 }
 
+type SubscriptionTaxSource = {
+  contractId: number | null;
+  ownTaxTreatment: string | null;
+  ownAmountBasis: string | null;
+  contractTaxTreatment: string | null;
+  contractAmountBasis: string | null;
+};
+
+/** 訂閱的有效稅別：綁了合約跟合約，沒綁看自己，NULL 沿用組織。 */
+function subscriptionTaxSetting(org: TaxSetting, s: SubscriptionTaxSource): TaxSetting {
+  return effectiveTaxSetting(
+    org,
+    { taxTreatment: s.ownTaxTreatment, amountBasis: s.ownAmountBasis },
+    s.contractId,
+    { taxTreatment: s.contractTaxTreatment, amountBasis: s.contractAmountBasis },
+  );
+}
+
+/** 訂閱清單：每列附上每期金額的 net / tax / gross（gross＝客戶每期實際要付）與有效稅別。 */
 export async function listSubscriptions(orgId: string) {
-  return subscriptionRows(getDb())
-    .where(and(eq(subscriptions.organizationId, orgId), isNull(subscriptions.deletedAt)))
-    .orderBy(desc(subscriptions.createdAt));
+  const [rows, org] = await Promise.all([
+    subscriptionRows(getDb())
+      .where(and(eq(subscriptions.organizationId, orgId), isNull(subscriptions.deletedAt)))
+      .orderBy(desc(subscriptions.createdAt)),
+    getOrgTaxSetting(orgId),
+  ]);
+  return rows.map((r) => ({
+    ...r,
+    ...taxedAmount(Number(r.amount), subscriptionTaxSetting(org, r), r.currency),
+  }));
 }
 
 export type ContractSubscription = {
@@ -1245,6 +1375,11 @@ export type ContractSubscription = {
   currency: string;
   intervalMonths: number;
   status: string;
+  net: number;
+  tax: number;
+  gross: number;
+  taxTreatment: TaxTreatment;
+  amountBasis: AmountBasis;
 };
 
 /**
@@ -1255,30 +1390,41 @@ export async function listSubscriptionsByContract(
   orgId: string,
 ): Promise<Map<number, ContractSubscription[]>> {
   const db = getDb();
-  const rows = await db
-    .select({
-      contractId: subscriptions.contractId,
-      id: subscriptions.id,
-      name: subscriptions.name,
-      amount: subscriptions.amount,
-      currency: subscriptions.currency,
-      intervalMonths: subscriptions.intervalMonths,
-      status: subscriptions.status,
-    })
-    .from(subscriptions)
-    .where(
-      and(
-        eq(subscriptions.organizationId, orgId),
-        isNotNull(subscriptions.contractId),
-        isNull(subscriptions.deletedAt),
-      ),
-    )
-    .orderBy(desc(subscriptions.createdAt));
+  const [rows, org] = await Promise.all([
+    db
+      .select({
+        contractId: subscriptions.contractId,
+        id: subscriptions.id,
+        name: subscriptions.name,
+        amount: subscriptions.amount,
+        currency: subscriptions.currency,
+        intervalMonths: subscriptions.intervalMonths,
+        status: subscriptions.status,
+        contractTaxTreatment: contracts.taxTreatment,
+        contractAmountBasis: contracts.amountBasis,
+      })
+      .from(subscriptions)
+      .leftJoin(contracts, eq(contracts.id, subscriptions.contractId))
+      .where(
+        and(
+          eq(subscriptions.organizationId, orgId),
+          isNotNull(subscriptions.contractId),
+          isNull(subscriptions.deletedAt),
+        ),
+      )
+      .orderBy(desc(subscriptions.createdAt)),
+    getOrgTaxSetting(orgId),
+  ]);
   const out = new Map<number, ContractSubscription[]>();
-  for (const { contractId, ...sub } of rows) {
+  for (const { contractId, contractTaxTreatment, contractAmountBasis, ...sub } of rows) {
     if (contractId == null) continue;
+    // 這裡全都綁了合約，稅別一律跟合約。
+    const setting = effectiveTaxSetting(org, null, contractId, {
+      taxTreatment: contractTaxTreatment,
+      amountBasis: contractAmountBasis,
+    });
     const list = out.get(contractId) ?? [];
-    list.push(sub);
+    list.push({ ...sub, ...taxedAmount(Number(sub.amount), setting, sub.currency) });
     out.set(contractId, list);
   }
   return out;
@@ -1291,30 +1437,13 @@ export async function getSubscription(orgId: string, id: number) {
   return row ?? null;
 }
 
-// 某訂閱各期已收金額：綁定此訂閱、同幣別、type=income 的交易，依 subscription_period 分組加總。
+// 某訂閱各期已收金額（含吸收的手續費）：有效分配（src/db/allocations.ts）裡分給此訂閱、同幣別的，依期別加總。
 export async function subscriptionPaidByPeriod(
   orgId: string,
   subscriptionId: number,
-): Promise<{ periodStart: string; paid: number }[]> {
-  const db = getDb();
-  const rows = await db
-    .select({
-      periodStart: transactions.subscriptionPeriod,
-      paid: sql<string>`coalesce(sum(${transactions.amount}), 0)`,
-    })
-    .from(transactions)
-    .where(
-      and(
-        eq(transactions.organizationId, orgId),
-        eq(transactions.subscriptionId, subscriptionId),
-        eq(transactions.type, "income"),
-        isNull(transactions.deletedAt),
-      ),
-    )
-    .groupBy(transactions.subscriptionPeriod);
-  return rows
-    .filter((r): r is { periodStart: string; paid: string } => r.periodStart != null)
-    .map((r) => ({ periodStart: r.periodStart, paid: Number(r.paid) }));
+): Promise<{ periodStart: string; paid: number; fee: number }[]> {
+  const map = await subscriptionPeriodCollected(orgId, [subscriptionId]);
+  return map.get(subscriptionId) ?? [];
 }
 
 export type SubscriptionForSchedule = {
@@ -1322,6 +1451,12 @@ export type SubscriptionForSchedule = {
   intervalMonths: number;
   startDate: string;
   endDate: string | null;
+  /**
+   * 有效稅別（src/lib/tax-amounts.ts 的 effectiveTaxSetting）。每期的 amount（含覆寫）跟訂閱本身同一個基準，
+   * 應收（expected）一律換成含稅 gross 再跟入帳比。沒給就當成不加稅（expected = amount）。
+   */
+  taxSetting?: TaxSetting;
+  currency?: string;
 };
 
 export type SubscriptionPeriodStatus = "paid" | "partial" | "overdue" | "upcoming";
@@ -1329,8 +1464,18 @@ export type SubscriptionPeriodStatus = "paid" | "partial" | "overdue" | "upcomin
 export type SubscriptionPeriod = {
   periodStart: string;
   periodLabel: string;
+  /** 該期金額原樣（訂閱預設或 set_subscription_period 覆寫），基準跟訂閱的 amountBasis 一樣。 */
+  amount: number;
+  /** 未稅 */
+  net: number;
+  /** 稅額 */
+  tax: number;
+  /** 應收＝含稅 gross（客戶實際要付）；收款狀態拿這個跟已收比。 */
   expected: number;
+  /** 已收（含吸收的手續費 feeAbsorbed）；收款狀態拿這個跟 expected 比。 */
   paid: number;
+  /** 已收裡面「同意少收」的手續費／匯差（收款分配的 fee 加總），不是錢。 */
+  feeAbsorbed: number;
   status: SubscriptionPeriodStatus;
   note: string | null;
   isOverride: boolean;
@@ -1393,12 +1538,15 @@ export async function listSubscriptionPeriods(
 //   其餘退回 sub.amount。覆寫的期別也一律納入顯示（即使還沒排到 / 沒收款）。
 export function computeSubscriptionSchedule(
   sub: SubscriptionForSchedule,
-  paidByPeriod: { periodStart: string; paid: number }[],
+  paidByPeriod: { periodStart: string; paid: number; fee?: number }[],
   explicitPeriods: SubscriptionPeriodOverride[],
   today: string,
 ): { periods: SubscriptionPeriod[]; totalOutstanding: number } {
-  const defaultExpected = Number(sub.amount);
+  const defaultAmount = Number(sub.amount);
+  const setting: TaxSetting = sub.taxSetting ?? { treatment: "none", basis: "net" };
+  const currency = sub.currency ?? "TWD";
   const paidMap = new Map(paidByPeriod.map((p) => [p.periodStart, p.paid]));
+  const feeMap = new Map(paidByPeriod.map((p) => [p.periodStart, p.fee ?? 0]));
   const overrideByStart = new Map(explicitPeriods.map((p) => [p.periodStart, p]));
 
   const starts = new Set<string>();
@@ -1427,7 +1575,8 @@ export function computeSubscriptionSchedule(
   const periods: SubscriptionPeriod[] = sorted.map((periodStart) => {
     const override = overrideByStart.get(periodStart);
     // expectedAmount 可為 NULL（只記請款/開發票日、不覆寫金額）→ 退回 sub.amount。
-    const expected = override?.expectedAmount ?? defaultExpected;
+    const amount = override?.expectedAmount ?? defaultAmount;
+    const { net, tax, gross: expected } = taxedAmount(amount, setting, currency);
     const paid = paidMap.get(periodStart) ?? 0;
     const upcoming = periodStart > today;
     let status: SubscriptionPeriodStatus;
@@ -1439,8 +1588,12 @@ export function computeSubscriptionSchedule(
     return {
       periodStart,
       periodLabel: periodStart,
+      amount,
+      net,
+      tax,
       expected,
       paid,
+      feeAbsorbed: feeMap.get(periodStart) ?? 0,
       status,
       note: override?.note ?? null,
       dueDate: override?.dueDate ?? null,
@@ -1449,7 +1602,7 @@ export function computeSubscriptionSchedule(
       isOverride: override?.expectedAmount != null,
     };
   });
-  return { periods, totalOutstanding };
+  return { periods, totalOutstanding: Math.round(totalOutstanding * 100) / 100 };
 }
 
 export type SubscriptionSchedule = {
@@ -1463,7 +1616,15 @@ export type SubscriptionSchedule = {
   endDate: string | null;
   status: string;
   nextChargeDate: string | null;
+  /** 預設每期金額（amount）拆出來的未稅／稅額／含稅 */
+  net: number;
+  tax: number;
+  gross: number;
+  /** 有效稅別（綁合約跟合約，否則自己，NULL 沿用組織） */
+  taxTreatment: TaxTreatment;
+  amountBasis: AmountBasis;
   periods: SubscriptionPeriod[];
+  /** 已到期各期的未收合計（含稅） */
   totalOutstanding: number;
 };
 
@@ -1475,12 +1636,14 @@ export async function getSubscriptionSchedule(
   const sub = await getSubscription(orgId, id);
   if (!sub) return null;
   const today = todayStr();
-  const [paidByPeriod, explicitPeriods] = await Promise.all([
+  const [paidByPeriod, explicitPeriods, org] = await Promise.all([
     subscriptionPaidByPeriod(orgId, id),
     listSubscriptionPeriods(orgId, id),
+    getOrgTaxSetting(orgId),
   ]);
+  const taxSetting = subscriptionTaxSetting(org, sub);
   const { periods, totalOutstanding } = computeSubscriptionSchedule(
-    sub,
+    { ...sub, taxSetting },
     paidByPeriod,
     explicitPeriods,
     today,
@@ -1499,6 +1662,7 @@ export async function getSubscriptionSchedule(
       sub.status === "active"
         ? nextChargeDate(sub.startDate, sub.intervalMonths, today, sub.endDate)
         : null,
+    ...taxedAmount(Number(sub.amount), taxSetting, sub.currency),
     periods,
     totalOutstanding,
   };
@@ -1604,55 +1768,69 @@ export async function listContractOptions(orgId: string) {
 
 export async function listContracts(orgId: string) {
   const db = getDb();
-  // 收款進度：只看綁定此合約、且同幣別的交易（合約金額是單一幣別，不混算）。
-  // received = income（已收）；cost = expense/advance（成本，僅供參考，不從合約金額扣）。
-  const receivedSum = sql<string>`coalesce(sum(${transactions.amount}) filter (where ${transactions.type} = 'income'), 0)`;
+  // 收款進度：已收（received）來自有效分配（src/db/allocations.ts 的 contractCollected）——
+  // 直接分給合約 + 分給它的請款項目 + 分給綁了它的訂閱期別，同幣別，含吸收的手續費（feeAbsorbed）。
+  // cost = 綁定此合約、同幣別的 expense/advance（成本，僅供參考，不從合約金額扣）。
   const costSum = sql<string>`coalesce(sum(${transactions.amount}) filter (where ${transactions.type} in ('expense','advance')), 0)`;
-  const rows = await db
-    .select({
-      id: contracts.id,
-      customerPartyId: contracts.customerPartyId,
-      customerName: parties.name,
-      projectId: contracts.projectId,
-      projectName: projects.name,
-      title: contracts.title,
-      amount: contracts.amount,
-      currency: contracts.currency,
-      startDate: contracts.startDate,
-      endDate: contracts.endDate,
-      signedDate: contracts.signedDate,
-      paymentTermsDays: contracts.paymentTermsDays,
-      status: contracts.status,
-      note: contracts.note,
-      fileUrl: contracts.fileUrl,
-      billingPlan: contracts.billingPlan,
-      installmentCount: contracts.installmentCount,
-      installmentSplit: contracts.installmentSplit,
-      billingIntervalMonths: contracts.billingIntervalMonths,
-      dueRule: contracts.dueRule,
-      dueDay: contracts.dueDay,
-      received: receivedSum,
-      cost: costSum,
-    })
-    .from(contracts)
-    .leftJoin(parties, eq(parties.id, contracts.customerPartyId))
-    .leftJoin(projects, eq(projects.id, contracts.projectId))
-    .leftJoin(
-      transactions,
-      and(
-        eq(transactions.contractId, contracts.id),
-        eq(transactions.currency, contracts.currency),
-        isNull(transactions.deletedAt),
-      ),
-    )
-    .where(and(eq(contracts.organizationId, orgId), isNull(contracts.deletedAt)))
-    .groupBy(contracts.id, parties.name, projects.name)
-    .orderBy(desc(contracts.createdAt));
+  const [rows, org, collected] = await Promise.all([
+    db
+      .select({
+        id: contracts.id,
+        customerPartyId: contracts.customerPartyId,
+        customerName: parties.name,
+        projectId: contracts.projectId,
+        projectName: projects.name,
+        title: contracts.title,
+        amount: contracts.amount,
+        currency: contracts.currency,
+        startDate: contracts.startDate,
+        endDate: contracts.endDate,
+        signedDate: contracts.signedDate,
+        paymentTermsDays: contracts.paymentTermsDays,
+        status: contracts.status,
+        note: contracts.note,
+        fileUrl: contracts.fileUrl,
+        billingPlan: contracts.billingPlan,
+        installmentCount: contracts.installmentCount,
+        installmentSplit: contracts.installmentSplit,
+        billingIntervalMonths: contracts.billingIntervalMonths,
+        dueRule: contracts.dueRule,
+        dueDay: contracts.dueDay,
+        /** 合約自己存的稅別（NULL＝沿用組織預設）；編輯表單回填用。 */
+        ownTaxTreatment: contracts.taxTreatment,
+        ownAmountBasis: contracts.amountBasis,
+        cost: costSum,
+      })
+      .from(contracts)
+      .leftJoin(parties, eq(parties.id, contracts.customerPartyId))
+      .leftJoin(projects, eq(projects.id, contracts.projectId))
+      .leftJoin(
+        transactions,
+        and(
+          eq(transactions.contractId, contracts.id),
+          eq(transactions.currency, contracts.currency),
+          isNull(transactions.deletedAt),
+        ),
+      )
+      .where(and(eq(contracts.organizationId, orgId), isNull(contracts.deletedAt)))
+      .groupBy(contracts.id, parties.name, projects.name)
+      .orderBy(desc(contracts.createdAt)),
+    getOrgTaxSetting(orgId),
+    contractCollected(orgId),
+  ]);
   return rows.map((r) => {
-    const received = Number(r.received);
+    const got = collected.get(r.id);
+    const received = got?.paid ?? 0;
+    const feeAbsorbed = got?.fee ?? 0;
     const cost = Number(r.cost);
-    const remaining = r.amount == null ? null : Number(r.amount) - received;
-    return { ...r, received, cost, remaining };
+    const setting = effectiveTaxSetting(org, {
+      taxTreatment: r.ownTaxTreatment,
+      amountBasis: r.ownAmountBasis,
+    });
+    // 入帳是客戶實際付的錢（含稅），未收一律拿含稅應收去減。
+    const taxed = taxedAmountOrNull(r.amount, setting, r.currency);
+    const { remaining } = collectionProgress(taxed.gross, received);
+    return { ...r, ...taxed, received, feeAbsorbed, cost, remaining };
   });
 }
 
@@ -1700,9 +1878,27 @@ export type BillingRow = {
   invoicedOn: string | null;
   /** 該開發票卻還沒開 */
   needsInvoice: boolean;
+  /** 金額原樣（請款項目的 amount／訂閱該期金額），基準看 amountBasis */
+  amount: number;
+  /** 未稅 */
+  net: number;
+  /** 稅額 */
+  tax: number;
+  /** 含稅 gross（客戶實際要付）；跟 expected 同一個數字，給只認 net/tax/gross 的呼叫端用 */
+  gross: number;
+  /** 應收＝含稅 gross（客戶實際要付）。收款狀態、未收、帳齡都拿這個比。 */
   expected: number;
+  /** 已收（含吸收的手續費 feeAbsorbed），來自有效收款分配（src/db/allocations.ts）。 */
   paid: number;
+  /** 已收裡面「同意少收」的手續費／匯差，不是錢。 */
+  feeAbsorbed: number;
   currency: string;
+  /** 有效稅別：綁合約跟合約，否則自己，NULL 沿用組織 */
+  taxTreatment: TaxTreatment;
+  amountBasis: AmountBasis;
+  /** 這一筆自己存的稅別（NULL＝沿用）；編輯表單回填用 */
+  ownTaxTreatment: string | null;
+  ownAmountBasis: string | null;
   /** 推導出來的顯示狀態 */
   status: BillingItemStatus;
   note: string | null;
@@ -1762,60 +1958,10 @@ export function isLockedScheduleRow(
   return row.billedOn != null || row.paidOn != null || row.invoicedOn != null || row.paid > 0;
 }
 
-/** 各請款項目已收金額：綁定該項目、type=income 的交易加總。 */
+/** 各請款項目已收金額（含吸收的手續費）：有效收款分配裡分給該項目、同幣別的加總。 */
 export async function billingItemPaidById(orgId: string): Promise<Map<number, number>> {
-  const db = getDb();
-  const rows = await db
-    .select({
-      billingItemId: transactions.billingItemId,
-      paid: sql<string>`coalesce(sum(${transactions.amount}), 0)`,
-    })
-    .from(transactions)
-    .where(
-      and(
-        eq(transactions.organizationId, orgId),
-        eq(transactions.type, "income"),
-        isNull(transactions.deletedAt),
-        sql`${transactions.billingItemId} is not null`,
-      ),
-    )
-    .groupBy(transactions.billingItemId);
-  return new Map(
-    rows
-      .filter((r): r is { billingItemId: number; paid: string } => r.billingItemId != null)
-      .map((r) => [r.billingItemId, Number(r.paid)]),
-  );
-}
-
-/** 全 org 各訂閱、各期已收金額（一次查完，避免看板 N+1）。 */
-async function subscriptionPaidByPeriodAll(
-  orgId: string,
-): Promise<Map<number, { periodStart: string; paid: number }[]>> {
-  const db = getDb();
-  const rows = await db
-    .select({
-      subscriptionId: transactions.subscriptionId,
-      periodStart: transactions.subscriptionPeriod,
-      paid: sql<string>`coalesce(sum(${transactions.amount}), 0)`,
-    })
-    .from(transactions)
-    .where(
-      and(
-        eq(transactions.organizationId, orgId),
-        eq(transactions.type, "income"),
-        isNull(transactions.deletedAt),
-        sql`${transactions.subscriptionId} is not null`,
-      ),
-    )
-    .groupBy(transactions.subscriptionId, transactions.subscriptionPeriod);
-  const out = new Map<number, { periodStart: string; paid: number }[]>();
-  for (const r of rows) {
-    if (r.subscriptionId == null || r.periodStart == null) continue;
-    const list = out.get(r.subscriptionId) ?? [];
-    list.push({ periodStart: r.periodStart, paid: Number(r.paid) });
-    out.set(r.subscriptionId, list);
-  }
-  return out;
+  const collected = await billingItemCollected(orgId);
+  return new Map([...collected].map(([id, c]) => [id, c.paid]));
 }
 
 /** 全 org 各訂閱的每期落地資料（一次查完，避免看板 N+1）。 */
@@ -1876,7 +2022,7 @@ export async function listBillingBoard(
   const today = todayStr();
   const cutoff = format(addDays(parseISO(today), -BOARD_PAID_LOOKBACK_DAYS), "yyyy-MM-dd");
 
-  const [itemRows, itemPaid, subRows, subPaidAll, subPeriodsAll] = await Promise.all([
+  const [itemRows, itemPaid, subRows, subPaidAll, subPeriodsAll, org] = await Promise.all([
     db
       .select({
         id: billingItems.id,
@@ -1898,6 +2044,10 @@ export async function listBillingBoard(
         needsInvoice: billingItems.needsInvoice,
         status: billingItems.status,
         note: billingItems.note,
+        ownTaxTreatment: billingItems.taxTreatment,
+        ownAmountBasis: billingItems.amountBasis,
+        contractTaxTreatment: contracts.taxTreatment,
+        contractAmountBasis: contracts.amountBasis,
       })
       .from(billingItems)
       .leftJoin(parties, eq(parties.id, billingItems.customerPartyId))
@@ -1905,20 +2055,33 @@ export async function listBillingBoard(
       .leftJoin(projects, eq(projects.id, billingItems.projectId))
       .where(and(eq(billingItems.organizationId, orgId), isNull(billingItems.deletedAt)))
       .orderBy(billingItems.dueDate),
-    billingItemPaidById(orgId),
+    billingItemCollected(orgId),
     subscriptionRows(db).where(
       and(eq(subscriptions.organizationId, orgId), isNull(subscriptions.deletedAt)),
     ),
-    subscriptionPaidByPeriodAll(orgId),
+    subscriptionPeriodCollected(orgId),
     subscriptionPeriodsAll(orgId),
+    getOrgTaxSetting(orgId),
   ]);
 
   const rows: BillingRow[] = [];
 
   for (const it of itemRows) {
     if (it.status === "cancelled") continue;
-    const expected = Number(it.amount);
-    const paid = itemPaid.get(it.id) ?? 0;
+    const taxed = taxedAmount(
+      Number(it.amount),
+      effectiveTaxSetting(
+        org,
+        { taxTreatment: it.ownTaxTreatment, amountBasis: it.ownAmountBasis },
+        it.contractId,
+        { taxTreatment: it.contractTaxTreatment, amountBasis: it.contractAmountBasis },
+      ),
+      it.currency,
+    );
+    // 應收是含稅 gross：入帳是客戶實際付的錢，拿未稅去比會永遠「部分收款」。
+    const expected = taxed.gross;
+    const collected: Collected = itemPaid.get(it.id) ?? { paid: 0, fee: 0 };
+    const paid = collected.paid;
     const status = deriveBillingStatus(
       {
         dueDate: it.dueDate,
@@ -1953,9 +2116,18 @@ export async function listBillingBoard(
       paidOn: it.paidOn,
       invoicedOn: it.invoicedOn,
       needsInvoice: it.needsInvoice && !it.invoicedOn && (it.billedOn != null || paid > 0),
+      amount: Number(it.amount),
+      net: taxed.net,
+      tax: taxed.tax,
+      gross: expected,
       expected,
       paid,
+      feeAbsorbed: collected.fee,
       currency: it.currency,
+      taxTreatment: taxed.taxTreatment,
+      amountBasis: taxed.amountBasis,
+      ownTaxTreatment: it.ownTaxTreatment,
+      ownAmountBasis: it.ownAmountBasis,
       status,
       note: it.note,
       rawStatus: it.status,
@@ -1964,8 +2136,9 @@ export async function listBillingBoard(
 
   for (const sub of subRows) {
     if (sub.status === "ended") continue;
+    const taxSetting = subscriptionTaxSetting(org, sub);
     const { periods } = computeSubscriptionSchedule(
-      sub,
+      { ...sub, taxSetting },
       subPaidAll.get(sub.id) ?? [],
       subPeriodsAll.get(sub.id) ?? [],
       today,
@@ -2004,9 +2177,18 @@ export async function listBillingBoard(
         paidOn: null,
         invoicedOn: p.invoicedOn,
         needsInvoice: !p.invoicedOn && (p.billedOn != null || p.paid > 0),
+        amount: p.amount,
+        net: p.net,
+        tax: p.tax,
+        gross: p.expected,
         expected: p.expected,
         paid: p.paid,
+        feeAbsorbed: p.feeAbsorbed,
         currency: sub.currency,
+        taxTreatment: taxSetting.treatment,
+        amountBasis: taxSetting.basis,
+        ownTaxTreatment: sub.ownTaxTreatment,
+        ownAmountBasis: sub.ownAmountBasis,
         status,
         note: p.note,
         rawStatus: null,
@@ -2228,8 +2410,10 @@ export async function listContractCoverage(
     .filter((c) => c.status !== "cancelled")
     .map((c) => {
       const items = byContract.get(c.id) ?? [];
-      const scheduled = items.reduce((s, r) => s + r.expected, 0);
-      const billed = items.filter((r) => r.billedOn != null).reduce((s, r) => s + r.expected, 0);
+      // 排程對的是合約金額本身：綁合約的請款項目跟合約同一個稅別基準，所以比原樣金額，
+      // 不比含稅（逐期四捨五入的稅額加總會跟合約總額差幾塊，誤報「漏排」）。
+      const scheduled = items.reduce((s, r) => s + r.amount, 0);
+      const billed = items.filter((r) => r.billedOn != null).reduce((s, r) => s + r.amount, 0);
       const amount = c.amount == null ? null : Number(c.amount);
       return {
         id: c.id,
@@ -2452,6 +2636,20 @@ export async function listActivity(
     .limit(opts.limit ?? 200);
 }
 
+/**
+ * 操作紀錄每一列 actor 的頭像網址（user.image），給操作紀錄頁畫頭像。
+ * 不併進 listActivity：那個形狀是 MCP list_activity 的 outputSchema，改了要跟著改 schema。
+ */
+export async function activityActorImages(orgId: string, ids: number[]): Promise<Map<number, string>> {
+  if (ids.length === 0) return new Map();
+  const rows = await getDb()
+    .select({ id: activityLog.id, image: user.image })
+    .from(activityLog)
+    .innerJoin(user, eq(user.id, activityLog.actorUserId))
+    .where(and(eq(activityLog.organizationId, orgId), inArray(activityLog.id, ids), isNotNull(user.image)));
+  return new Map(rows.filter((r) => r.image).map((r) => [r.id, r.image as string]));
+}
+
 // 每筆資料的「誰、何時建立 / 最後修改」，從 activity_log 衍生（不需在各表加欄位）。
 // 一次查一批 id：取每個 entity 最後一筆 create 與最後一筆 update。
 // #15（操作紀錄）之前的舊資料在 log 裡沒有紀錄，呼叫端可退回該列自己的 createdAt。
@@ -2518,74 +2716,35 @@ export async function getAuditMeta(
   return map;
 }
 
-// ---- 固定支出（recurring_expenses，migrations/0032）----
+// ---- 固定支出的交易（固定支出 = 有排程的廠商計費帳戶，src/lib/recurring-expenses.ts）----
+
+/** 這筆交易被哪些帳戶的雲端帳單綁住（match_status = matched / manual / created）。 */
+const invoiceAccountIdsOfTxn = sql<number[] | null>`(
+  select json_agg(distinct ${vendorInvoices.billingAccountId})
+  from ${vendorInvoices}
+  where ${vendorInvoices.matchedTransactionId} = ${transactions.id}
+    and ${vendorInvoices.organizationId} = ${transactions.organizationId}
+    and ${vendorInvoices.matchStatus} in ('matched', 'manual', 'created')
+)`;
 
 /**
- * 固定支出列表（含廠商、付款方式，以及付款方式最後從哪個帳本帳戶扣）；web 頁、MCP 與
- * Discord 通知共用。付款方式被軟刪除時 label 等欄位為 null。
+ * [start, endExclusive)（台北日曆）的支出與代墊，給固定支出回顧與「這期付了沒」用：實際付款帳戶、
+ * 對象、代墊的員工，以及判斷屬於哪個廠商計費帳戶要的欄位（vendor_billing_account_id、
+ * 綁到這筆交易的雲端帳單帳戶）。金額在這裡轉成 number（領域模組只吃 number）。
+ *
+ * relatedTo：只要跟這些帳戶有關的交易（vendor_billing_account_id 在 accountIds 內、對象在
+ * partyIds 內、或被這些帳戶的雲端帳單綁住）—— 範圍長（年繳）時不必把整個組織的支出都撈出來。
  */
-export async function listRecurringExpenses(orgId: string, opts: { activeOnly?: boolean } = {}) {
-  const db = getDb();
-  return db
-    .select({
-      id: recurringExpenses.id,
-      name: recurringExpenses.name,
-      partyId: recurringExpenses.partyId,
-      partyName: parties.name,
-      matchPattern: recurringExpenses.matchPattern,
-      paymentMethodId: recurringExpenses.paymentMethodId,
-      paymentMethodLabel: paymentMethods.label,
-      paymentMethodLast4: paymentMethods.last4,
-      expectedAccountId: paymentMethods.settlesFromAccountId,
-      expectedAccountName: bankAccounts.name,
-      schedule: recurringExpenses.schedule,
-      anchorDate: recurringExpenses.anchorDate,
-      intervalMonths: recurringExpenses.intervalMonths,
-      expectedAmount: recurringExpenses.expectedAmount,
-      currency: recurringExpenses.currency,
-      billingUrl: recurringExpenses.billingUrl,
-      note: recurringExpenses.note,
-      isActive: recurringExpenses.isActive,
-      createdAt: recurringExpenses.createdAt,
-      updatedAt: recurringExpenses.updatedAt,
-    })
-    .from(recurringExpenses)
-    .leftJoin(parties, eq(parties.id, recurringExpenses.partyId))
-    .leftJoin(
-      paymentMethods,
-      and(
-        eq(paymentMethods.id, recurringExpenses.paymentMethodId),
-        eq(paymentMethods.organizationId, orgId),
-        isNull(paymentMethods.deletedAt),
-      ),
-    )
-    .leftJoin(
-      bankAccounts,
-      and(eq(bankAccounts.id, paymentMethods.settlesFromAccountId), eq(bankAccounts.organizationId, orgId)),
-    )
-    .where(
-      and(
-        eq(recurringExpenses.organizationId, orgId),
-        isNull(recurringExpenses.deletedAt),
-        opts.activeOnly ? eq(recurringExpenses.isActive, true) : undefined,
-      ),
-    )
-    .orderBy(desc(recurringExpenses.isActive), recurringExpenses.name, recurringExpenses.id);
-}
-
-export type RecurringExpenseRow = Awaited<ReturnType<typeof listRecurringExpenses>>[number];
-
-/**
- * 某個月（台北日曆，'YYYY-MM'）的支出與代墊，給固定支出回顧比對用：實際付款帳戶、
- * 對象名稱、代墊的員工。金額在這裡轉成 number（領域模組只吃 number）。
- */
-export async function listLedgerTransactionsForPeriod(
+export async function listLedgerTransactionsInRange(
   orgId: string,
-  period: string,
+  start: string,
+  endExclusive: string,
+  relatedTo?: { accountIds: number[]; partyIds: number[] },
 ): Promise<LedgerTransaction[]> {
   const db = getDb();
-  const { start, endExclusive } = periodRange(period);
   const settleParty = aliasedTable(parties, "period_settle_party");
+  const accountIds = relatedTo?.accountIds.length ? relatedTo.accountIds : [0];
+  const partyIds = relatedTo?.partyIds.length ? relatedTo.partyIds : [0];
   const rows = await db
     .select({
       id: transactions.id,
@@ -2596,10 +2755,13 @@ export async function listLedgerTransactionsForPeriod(
       fromAccountId: transactions.fromAccountId,
       fromAccountName: bankAccounts.name,
       cardLast4: sql<string | null>`${transactions.externalMeta}->>'cardLastFour'`,
+      partyId: transactions.partyId,
       partyName: parties.name,
       description: transactions.description,
       // 代墊人：員工姓名，或代墊的公司名稱（migrations/0036）
       settleEmployeeName: sql<string | null>`coalesce(${employees.name}, ${settleParty.name})`,
+      vendorBillingAccountId: transactions.vendorBillingAccountId,
+      invoiceAccountIds: invoiceAccountIdsOfTxn,
     })
     .from(transactions)
     .leftJoin(bankAccounts, eq(bankAccounts.id, transactions.fromAccountId))
@@ -2613,12 +2775,35 @@ export async function listLedgerTransactionsForPeriod(
         gte(transactions.txnDate, start),
         lt(transactions.txnDate, endExclusive),
         isNull(transactions.deletedAt),
+        relatedTo
+          ? or(
+              inArray(transactions.vendorBillingAccountId, accountIds),
+              inArray(transactions.partyId, partyIds),
+              sql`exists (
+                select 1 from ${vendorInvoices}
+                where ${vendorInvoices.matchedTransactionId} = ${transactions.id}
+                  and ${vendorInvoices.organizationId} = ${transactions.organizationId}
+                  and ${inArray(vendorInvoices.billingAccountId, accountIds)}
+              )`,
+            )
+          : undefined,
       ),
     )
     .orderBy(transactions.txnDate, transactions.id);
   return rows.map((r) => ({
     ...r,
+    currency: r.currency.trim(),
     type: r.type === "advance" ? "advance" : "expense",
     amount: Number(r.amount),
+    invoiceAccountIds: (r.invoiceAccountIds ?? []).map(Number),
   }));
+}
+
+/** 某個月（台北日曆，'YYYY-MM'）的支出與代墊（整個組織），給固定支出回顧比對用。 */
+export async function listLedgerTransactionsForPeriod(
+  orgId: string,
+  period: string,
+): Promise<LedgerTransaction[]> {
+  const { start, endExclusive } = periodRange(period);
+  return listLedgerTransactionsInRange(orgId, start, endExclusive);
 }

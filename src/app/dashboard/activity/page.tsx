@@ -2,7 +2,7 @@ import { getTranslations } from "next-intl/server";
 import { EmptyRow } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { TableCard } from "@/components/table-card";
-import { Badge } from "@/components/ui/badge";
+import { StatusTag } from "@/components/ds/status-dot";
 import {
   Table,
   TableBody,
@@ -11,17 +11,20 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { listActivity } from "@/db/queries";
+import { activityActorImages, listActivity } from "@/db/queries";
+import { activityUndoLinks } from "@/db/undo";
+import { PartyAvatar } from "@/components/party-avatar";
 import { formatDateTime } from "@/lib/format";
 import { requireOrg } from "@/lib/session";
+import { ActivityDetailProvider, ActivityRow, UndoOfLink } from "./activity-detail";
 
 export const dynamic = "force-dynamic";
 
-const actionVariant: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
-  create: "secondary",
-  update: "outline",
-  delete: "destructive",
-  read: "outline",
+const actionTone: Record<string, "neutral" | "primary" | "income" | "risk"> = {
+  create: "income",
+  update: "primary",
+  delete: "risk",
+  read: "neutral",
 };
 
 export default async function ActivityPage() {
@@ -48,16 +51,33 @@ export default async function ActivityPage() {
     payroll_run: t("entity.payroll_run"),
     payslip: t("entity.payslip"),
     integration: t("entity.integration"),
+    api_key: t("entity.api_key"),
+    tool: t("entity.tool"),
+    organization: t("entity.organization"),
+    employee_bank_account: t("entity.employee_bank_account"),
+    subscription_period: t("entity.subscription_period"),
+    vendor_billing_account: t("entity.vendor_billing_account"),
+    payment_method: t("entity.payment_method"),
+    vendor_invoice: t("entity.vendor_invoice"),
+    recurring_expense: t("entity.recurring_expense"),
+    ai_rule: t("entity.ai_rule"),
+    calendar: t("entity.calendar"),
+    member: t("entity.member"),
+    journal_entry: t("entity.journal_entry"),
+    fixed_asset: t("entity.fixed_asset"),
+    gl_account: t("entity.gl_account"),
+    fx_rate: t("entity.fx_rate"),
+    fiscal_period: t("entity.fiscal_period"),
   };
   const { orgId } = await requireOrg();
   const rows = await listActivity(orgId, { limit: 300 });
+  const ids = rows.map((r) => r.id);
+  const [actorImages, undoLinks] = await Promise.all([activityActorImages(orgId, ids), activityUndoLinks(orgId, ids)]);
 
   return (
     <>
-      <PageHeader
-        title={t("title")}
-        description={t("description")}
-      />
+      <PageHeader title={t("title")} />
+      <ActivityDetailProvider>
       <TableCard>
         <Table>
           <TableHeader>
@@ -75,38 +95,86 @@ export default async function ActivityPage() {
               <EmptyRow colSpan={6} message={t("empty")} />
             ) : (
               rows.map((r) => (
-                <TableRow key={r.id}>
-                  <TableCell className="whitespace-nowrap text-muted-foreground">
+                <ActivityRow key={r.id} id={r.id}>
+                  <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
                     {formatDateTime(r.createdAt)}
                   </TableCell>
-                  <TableCell className="whitespace-nowrap">
-                    {r.actorName ?? r.actorEmail ?? (r.channel === "system" ? t("systemActor") : "—")}
+                  <TableCell className="whitespace-nowrap font-medium">
+                    <ActorCell
+                      name={r.actorName ?? r.actorEmail}
+                      image={actorImages.get(r.id) ?? null}
+                      fallback={r.channel === "system" ? t("systemActor") : "—"}
+                    />
                   </TableCell>
                   <TableCell>
-                    {r.channel === "mcp" || r.channel === "system" ? (
-                      <Badge variant="secondary">{t(`source.${r.channel}`)}</Badge>
+                    {r.channel === "mcp" ||
+                    r.channel === "ai" ||
+                    r.channel === "api" ||
+                    r.channel === "line" ||
+                    r.channel === "whatsapp" ||
+                    r.channel === "system" ? (
+                      <StatusTag tone={r.channel === "system" ? "neutral" : "primary"}>
+                        {t(`source.${r.channel}`)}
+                      </StatusTag>
                     ) : (
-                      <span className="text-muted-foreground">{t("source.web")}</span>
+                      <span className="text-xs text-muted-foreground">{t("source.web")}</span>
                     )}
                   </TableCell>
                   <TableCell>
-                    <Badge variant={actionVariant[r.action] ?? "outline"}>
+                    <StatusTag tone={actionTone[r.action] ?? "neutral"}>
                       {actionLabel[r.action] ?? r.action}
-                    </Badge>
+                    </StatusTag>
                   </TableCell>
                   <TableCell className="whitespace-nowrap">
                     {entityLabel[r.entityType] ?? r.entityType}
-                    {r.entityId == null ? "" : ` #${r.entityId}`}
+                    {r.entityId == null ? null : (
+                      <span className="ml-1 text-xs text-muted-foreground tabular-nums">#{r.entityId}</span>
+                    )}
                   </TableCell>
-                  <TableCell className="max-w-[28ch] truncate text-muted-foreground" title={r.summary ?? ""}>
-                    {r.summary ?? "—"}
+                  <TableCell className="max-w-[36ch] text-muted-foreground">
+                    <div className="flex items-center gap-2">
+                      <span className="min-w-0 truncate" title={r.summary ?? ""}>
+                        {r.summary ?? "—"}
+                      </span>
+                      <UndoMarks links={undoLinks.get(r.id)} undoneLabel={t("undo.undoneBy")} />
+                    </div>
                   </TableCell>
-                </TableRow>
+                </ActivityRow>
               ))
             )}
           </TableBody>
         </Table>
       </TableCard>
+      </ActivityDetailProvider>
     </>
+  );
+}
+
+/** 這筆是復原（「已復原 #id」，點了開原本那筆）／這筆被復原過（「已被復原」）。 */
+function UndoMarks({
+  links,
+  undoneLabel,
+}: Readonly<{ links: { undoOf: number | null; undoneBy: number | null } | undefined; undoneLabel: string }>) {
+  if (!links) return null;
+  return (
+    <span className="flex shrink-0 items-center gap-2">
+      {links.undoOf === null ? null : <UndoOfLink id={links.undoOf} />}
+      {links.undoneBy === null ? null : <StatusTag tone="neutral">{undoneLabel}</StatusTag>}
+    </span>
+  );
+}
+
+/** 操作人：有名字就畫頭像（有上傳圖用圖，沒有用首字）＋名字；沒有就是系統或「—」。 */
+function ActorCell({
+  name,
+  image,
+  fallback,
+}: Readonly<{ name: string | null; image: string | null; fallback: string }>) {
+  if (!name) return fallback;
+  return (
+    <span className="inline-flex items-center gap-2">
+      <PartyAvatar name={name} src={image} size="sm" className="rounded-full" />
+      {name}
+    </span>
   );
 }

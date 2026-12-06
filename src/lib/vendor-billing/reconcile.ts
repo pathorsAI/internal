@@ -1,6 +1,8 @@
 import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { paymentMethods, transactions, vendorBillingAccounts, vendorInvoices } from "@/db/schema";
+import { parties, paymentMethods, transactions, vendorBillingAccounts, vendorInvoices } from "@/db/schema";
+import { insertTransactions } from "@/lib/linking/write";
+import { applyImportCategoryRules, recordImportRuleApplications } from "@/lib/ai/import-rules";
 import { matchPartiesOf, parseRejectedTransactionIds } from "./account-meta";
 import {
   addDays,
@@ -13,6 +15,7 @@ import {
   type MatchTransaction,
   type MatchUpdate,
 } from "./match";
+import { notPromotionTransaction } from "./promotion-ledger";
 import { taipeiToday } from "./sync-plan";
 
 /**
@@ -96,37 +99,51 @@ export async function createLedgerTransactionForInvoice(
   }
   const amount = invoice.amount.toFixed(2);
   const period = invoice.periodStart && invoice.periodEnd ? `（${invoice.periodStart}～${invoice.periodEnd}）` : "";
-  const inserted = await db
-    .insert(transactions)
-    .values({
-      organizationId: orgId,
-      type: "expense",
-      txnDate: invoice.invoiceDate,
-      description: `${PROVIDER_NAME[account.provider] ?? account.provider} ${account.displayName} 帳單 ${invoice.externalRef}${period}`,
-      categoryId: null,
-      partyId,
-      amount,
-      currency: invoice.currency,
-      amountTwd: invoice.currency === "TWD" ? amount : null,
-      fromAccountId,
-      book: "internal",
-      billedToCompanyTaxId: false,
-      externalSource,
-      externalRef: invoice.externalRef,
-      externalMeta: {
-        vendorInvoiceId: invoice.id,
-        billingAccountId: invoice.billingAccountId,
-        billingAccount: account.displayName,
-        periodStart: invoice.periodStart,
-        periodEnd: invoice.periodEnd,
-        source: invoice.source,
+  const description = `${PROVIDER_NAME[account.provider] ?? account.provider} ${account.displayName} 帳單 ${invoice.externalRef}${period}`;
+  // 組織的 AI 分類規則（例如「Google Cloud 都歸雲端主機」）：只填分類，仍是待確認。
+  const [party] = await db
+    .select({ name: parties.name, taxId: parties.taxId })
+    .from(parties)
+    .where(and(eq(parties.id, partyId), eq(parties.organizationId, orgId)))
+    .limit(1);
+  const ruled = await applyImportCategoryRules(orgId, [
+    { type: "expense", categoryId: null, needsReview: true, partyName: party?.name ?? null, taxId: party?.taxId ?? null, description },
+  ]);
+  const inserted = await insertTransactions(
+    { db, orgId, source: "vendor_billing" },
+    [
+      {
+        organizationId: orgId,
+        type: "expense",
+        txnDate: invoice.invoiceDate,
+        description,
+        categoryId: ruled.rows[0].categoryId,
+        partyId,
+        vendorBillingAccountId: invoice.billingAccountId,
+        amount,
+        currency: invoice.currency,
+        amountTwd: invoice.currency === "TWD" ? amount : null,
+        fromAccountId,
+        book: "internal",
+        billedToCompanyTaxId: false,
+        externalSource,
+        externalRef: invoice.externalRef,
+        externalMeta: {
+          vendorInvoiceId: invoice.id,
+          billingAccountId: invoice.billingAccountId,
+          billingAccount: account.displayName,
+          periodStart: invoice.periodStart,
+          periodEnd: invoice.periodEnd,
+          source: invoice.source,
+        },
+        needsReview: true,
       },
-      needsReview: true,
-    })
-    .onConflictDoNothing()
-    .returning({ id: transactions.id });
+    ],
+    { onConflictDoNothing: true },
+  );
 
-  let txnId = inserted[0]?.id ?? null;
+  if (inserted.length > 0) await recordImportRuleApplications(ruled.ruleIds);
+  let txnId = inserted[0]?.row.id ?? null;
   let status: "created" | "linked" | "deleted" = "created";
   if (txnId === null) {
     const [existing] = await db
@@ -213,6 +230,7 @@ async function loadCandidateTransactions(db: Db, orgId: string, open: LoadedInvo
         eq(transactions.type, "expense"),
         isNull(transactions.deletedAt),
         inArray(transactions.partyId, parties),
+        notPromotionTransaction,
         gte(transactions.txnDate, dates[0]),
         lte(transactions.txnDate, addDays(dates.at(-1) as string, GROUP_WINDOW_DAYS)),
       ),

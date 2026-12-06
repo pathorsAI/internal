@@ -2,7 +2,7 @@ import { getTranslations } from "next-intl/server";
 import { PageHeader } from "@/components/page-header";
 import { TableCard } from "@/components/table-card";
 import { EmptyRow } from "@/components/empty-state";
-import { signColor, txnTypeColor } from "@/components/amount";
+import { Amount } from "@/components/amount";
 import { Badge } from "@/components/ui/badge";
 import {
   Table,
@@ -20,9 +20,9 @@ import {
   listProjects,
   summarizeTaxPeriod,
 } from "@/db/queries";
+import { absorbedFeesTotal } from "@/db/allocations";
 import { formatCurrency } from "@/lib/format";
 import { requireOrg } from "@/lib/session";
-import { cn } from "@/lib/utils";
 import { shiftTaxPeriod, taxPeriodOf } from "@/lib/vat";
 import { todayStr } from "@/lib/mcp/shared";
 import { ReceivableAging } from "./receivable-aging";
@@ -47,23 +47,27 @@ export default async function ReportsPage() {
 
   // 三張新報表都建立在同一份看板資料上 —— 抓一次就好，數字也保證一致。
   const board = await listBillingBoard(orgId, { includeAllHistory: true });
-  const [vendorCosts, projects, coverage, currentTax, previousTax] = await Promise.all([
+  // 匯款手續費（吸收）：收款分配的 fee，管理帳、今年 1/1 到今天（依交易日）。
+  const today = todayStr();
+  const year = today.slice(0, 4);
+  const [vendorCosts, projects, coverage, currentTax, previousTax, absorbed] = await Promise.all([
     listVendorCosts(orgId),
     listProjects(orgId),
     listContractCoverage(orgId, board),
     summarizeTaxPeriod(orgId, board, current.start, current.end),
     summarizeTaxPeriod(orgId, board, previous.start, previous.end),
+    absorbedFeesTotal(orgId, `${year}-01-01`, today),
   ]);
-  const aging = computeReceivableAging(board, todayStr());
+  const aging = computeReceivableAging(board, today);
   const totalVendorCost = vendorCosts.reduce((s, v) => s + v.total, 0);
 
   return (
     <>
-      <PageHeader title={t("title")} description={t("description")} />
+      <PageHeader title={t("title")} />
       <ReportsNav active="overview" />
 
       <div className="grid gap-6">
-        <ReceivableAging rows={aging} />
+        <ReceivableAging rows={aging} absorbedFees={{ year, totals: absorbed }} />
 
         <div className="grid gap-6 lg:grid-cols-2">
           <TaxPeriodCard period={current} summary={currentTax} highlight />
@@ -95,8 +99,9 @@ export default async function ReportsPage() {
                       <Badge variant="outline">{labelMap[v.label] ?? v.label}</Badge>
                     </TableCell>
                     <TableCell className="text-right tabular-nums">{v.txnCount}</TableCell>
-                    <TableCell className="text-right font-medium tabular-nums">
-                      {formatCurrency(v.total)}
+                    <TableCell className="text-right font-medium">
+                      {/* 整張表都是成本，當彙總數字看，不再每列加負號 */}
+                      <Amount value={v.total} kind="neutral" />
                     </TableCell>
                   </TableRow>
                 ))
@@ -105,7 +110,7 @@ export default async function ReportsPage() {
           </Table>
         </TableCard>
 
-        <TableCard title={t("projectPnl.title")} action={t("projectPnl.description")}>
+        <TableCard title={t("projectPnl.title")}>
           <Table>
             <TableHeader>
               <TableRow>
@@ -124,16 +129,14 @@ export default async function ReportsPage() {
                   <TableRow key={p.id}>
                     <TableCell className="font-medium">{p.name}</TableCell>
                     <TableCell className="text-muted-foreground">{p.clientName ?? "—"}</TableCell>
-                    <TableCell className={cn("text-right tabular-nums", txnTypeColor("income"))}>
-                      {formatCurrency(p.income)}
+                    <TableCell className="text-right">
+                      <Amount value={p.income} kind="income" />
                     </TableCell>
-                    <TableCell className={cn("text-right tabular-nums", txnTypeColor("expense"))}>
-                      {formatCurrency(p.expense)}
+                    <TableCell className="text-right">
+                      <Amount value={p.expense} kind="expense" />
                     </TableCell>
-                    <TableCell
-                      className={cn("text-right font-medium tabular-nums", signColor(p.net))}
-                    >
-                      {formatCurrency(p.net)}
+                    <TableCell className="text-right font-medium">
+                      <Amount value={p.net} />
                     </TableCell>
                   </TableRow>
                 ))

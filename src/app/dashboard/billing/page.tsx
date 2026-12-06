@@ -1,12 +1,10 @@
 import Link from "next/link";
 import { getTranslations } from "next-intl/server";
-import { CalendarClock } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { TableCard } from "@/components/table-card";
 import { EmptyRow } from "@/components/empty-state";
 import { RowDialog } from "@/components/row-dialog";
 import { DeleteButton } from "@/components/delete-button";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Table,
@@ -30,6 +28,9 @@ import { canManageOrg, requireOrgWithRole } from "@/lib/session";
 import { getIntegration } from "@/lib/integrations/store";
 import { getCalendarSettings } from "@/lib/google-calendar";
 import { cn } from "@/lib/utils";
+import { Amount } from "@/components/amount";
+import { Progress } from "@/components/ds/progress";
+import { StatusTag } from "@/components/ds/status-dot";
 import { BillingStatusBadge } from "./billing-status";
 import { SummaryCards, type BoardFilter } from "./summary-cards";
 import { NewBillingItemDialog } from "./new-billing-item-dialog";
@@ -39,6 +40,8 @@ import { IssueInvoiceDialog } from "./issue-invoice-dialog";
 import { RecordPaymentDialog } from "./record-payment-dialog";
 import { SyncCalendarButton } from "./sync-calendar-button";
 import { SimpanyIssueSheet, type SimpanyIssueSource } from "../invoices/simpany-issue-sheet";
+import { getOrgTaxSetting } from "@/db/org-tax";
+import { TaxBreakdown } from "@/components/tax-breakdown";
 
 export const dynamic = "force-dynamic";
 
@@ -67,24 +70,38 @@ function outstandingLabel(t: T, expected: number, paid: number, currency: string
   return t("amount.settled");
 }
 
-/** 已收 / 應收 + 未收差額，沿用合約頁「收款進度」的資訊密度。 */
+/**
+ * 已收 / 應收 + 未收差額，沿用合約頁「收款進度」的資訊密度。
+ * 收了一部分才畫進度條 —— 沒收或收齊時一條空的 / 滿的線沒有多的資訊。
+ * 應收（expected）是含稅 gross；有稅額才在最下面多一行未稅＋稅。
+ */
 function AmountCell({ row, t }: Readonly<{ row: BillingRow; t: T }>) {
+  const partial = row.paid > 0 && row.paid < row.expected;
   return (
-    <div className="min-w-[150px] space-y-0.5 text-sm tabular-nums">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="font-medium">{formatCurrency(row.paid, row.currency)}</span>
-        <span className="text-xs text-muted-foreground">
+    <div className="ml-auto w-fit min-w-[150px] space-y-0.5 text-right text-sm">
+      <div className="flex items-baseline justify-end gap-1">
+        <Amount value={row.paid} currency={row.currency} kind="neutral" className="font-medium" />
+        <span className="text-xs text-muted-foreground tabular-nums">
           / {formatCurrency(row.expected, row.currency)}
         </span>
       </div>
-      <div className="text-xs text-muted-foreground">
+      {partial ? (
+        <Progress value={row.paid} max={row.expected} className="my-1" />
+      ) : null}
+      <div className="text-xs text-muted-foreground tabular-nums">
         {outstandingLabel(t, row.expected, row.paid, row.currency)}
       </div>
+      {row.feeAbsorbed > 0 ? (
+        <div className="text-xs text-muted-foreground tabular-nums">
+          {t("amount.feeAbsorbed", { amount: formatCurrency(row.feeAbsorbed, row.currency) })}
+        </div>
+      ) : null}
+      <TaxBreakdown net={row.net} tax={row.tax} />
     </div>
   );
 }
 
-/** 發票欄：已開就顯示日期，該開沒開就標紅，不需要開就留白。 */
+/** 發票欄：已開就顯示日期，該開沒開就標待開（琥珀），不需要開就留白。 */
 function InvoiceCell({ row, t }: Readonly<{ row: BillingRow; t: T }>) {
   if (row.invoicedOn) {
     return (
@@ -95,9 +112,7 @@ function InvoiceCell({ row, t }: Readonly<{ row: BillingRow; t: T }>) {
   }
   if (row.needsInvoice) {
     return (
-      <Badge variant="outline" className="border-expense/40 text-expense">
-        {t("table.pendingInvoice")}
-      </Badge>
+      <StatusTag tone="warning">{t("table.pendingInvoice")}</StatusTag>
     );
   }
   return <span className="text-xs text-muted-foreground">—</span>;
@@ -164,7 +179,9 @@ function InvoiceAction({ row, simpany }: Readonly<{ row: BillingRow; simpany: bo
           customerName={row.customerName}
           customerTaxId={row.customerTaxId}
           title={row.title}
-          expected={row.expected}
+          amount={row.amount}
+          taxTreatment={row.taxTreatment}
+          amountBasis={row.amountBasis}
           currency={row.currency}
         />
       );
@@ -180,7 +197,9 @@ function InvoiceAction({ row, simpany }: Readonly<{ row: BillingRow; simpany: bo
       customerName={row.customerName}
       customerTaxId={row.customerTaxId}
       title={row.title}
-      expected={row.expected}
+      amount={row.amount}
+      taxTreatment={row.taxTreatment}
+      amountBasis={row.amountBasis}
       currency={row.currency}
     />
   );
@@ -220,14 +239,16 @@ export default async function BillingPage({
   const filter =
     rawFilter && FILTERS.has(rawFilter as BoardFilter) ? (rawFilter as BoardFilter) : null;
 
-  const [rows, parties, projects, contracts, calendar, simpanyIntegration] = await Promise.all([
-    listBillingBoard(orgId),
-    listParties(orgId),
-    listProjects(orgId),
-    listContracts(orgId),
-    getCalendarSettings(orgId),
-    getIntegration(orgId, "simpany"),
-  ]);
+  const [rows, parties, projects, contracts, calendar, simpanyIntegration, orgTax] =
+    await Promise.all([
+      listBillingBoard(orgId),
+      listParties(orgId),
+      listProjects(orgId),
+      listContracts(orgId),
+      getCalendarSettings(orgId),
+      getIntegration(orgId, "simpany"),
+      getOrgTaxSetting(orgId),
+    ]);
   // 「在 Simpany 開立」只給 owner / admin，且整合要已開啟；其餘沿用手動流程。
   const simpany =
     canManageOrg(role) &&
@@ -243,10 +264,7 @@ export default async function BillingPage({
 
   return (
     <>
-      <PageHeader
-        title={t("page.title")}
-        description={t("page.description")}
-      >
+      <PageHeader title={t("page.title")}>
         <SyncCalendarButton
           connected={Boolean(calendar?.ownerUserId && calendar?.googleCalendarId)}
         />
@@ -254,6 +272,7 @@ export default async function BillingPage({
           parties={partyOptions}
           contracts={contractOptions}
           projects={projectOptions}
+          orgTax={orgTax}
         />
       </PageHeader>
 
@@ -278,7 +297,7 @@ export default async function BillingPage({
               <TableHead>{t("table.columns.customer")}</TableHead>
               <TableHead>{t("table.columns.item")}</TableHead>
               <TableHead>{t("table.columns.dueDate")}</TableHead>
-              <TableHead>{t("table.columns.amount")}</TableHead>
+              <TableHead className="text-right">{t("table.columns.amount")}</TableHead>
               <TableHead>{t("table.columns.status")}</TableHead>
               <TableHead>{t("table.columns.invoice")}</TableHead>
               <TableHead>{t("table.columns.nextAction")}</TableHead>
@@ -308,7 +327,7 @@ export default async function BillingPage({
                     <TableCell
                       className={cn(
                         "text-sm tabular-nums",
-                        row.status === "overdue" && "text-expense",
+                        row.status === "overdue" && "text-destructive",
                       )}
                     >
                       {row.dueDate ? formatDate(row.dueDate) : "—"}
@@ -359,7 +378,8 @@ export default async function BillingPage({
                         contractId: row.contractId,
                         projectId: row.projectId,
                         title: row.title,
-                        amount: String(row.expected),
+                        // 原樣金額（基準看稅別），不是含稅應收 —— 回填 expected 存檔會把稅灌進金額。
+                        amount: String(row.amount),
                         currency: row.currency,
                         dueDate: row.dueDate,
                         billedOn: row.billedOn,
@@ -368,7 +388,10 @@ export default async function BillingPage({
                         needsInvoice: row.needsInvoice || row.invoicedOn != null,
                         status: row.rawStatus ?? "scheduled",
                         note: row.note,
+                        taxTreatment: row.ownTaxTreatment,
+                        amountBasis: row.ownAmountBasis,
                       }}
+                      orgTax={orgTax}
                       parties={partyOptions}
                       contracts={contractOptions}
                       projects={projectOptions}
@@ -383,11 +406,6 @@ export default async function BillingPage({
           </TableBody>
         </Table>
       </TableCard>
-
-      <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        <CalendarClock className="size-3.5" />
-        {t("page.footerHint")}
-      </p>
     </>
   );
 }

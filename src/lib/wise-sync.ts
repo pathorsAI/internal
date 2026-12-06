@@ -1,7 +1,8 @@
 import { and, eq, inArray, isNull, max, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { bankAccounts, transactions } from "@/db/schema";
-import { resolveOrCreateParties } from "@/lib/party-resolve";
+import { pendingPartyOf, resolvePartiesForWrite, type PartyResolution } from "@/lib/linking/party";
+import { insertTransactions, updateTransactionsPlain, type LinkedInsert } from "@/lib/linking/write";
 import { getIntegration, updateConfig } from "@/lib/integrations/store";
 import type { IntegrationConfig } from "@/lib/integrations/types";
 import {
@@ -13,6 +14,7 @@ import {
   type WiseProfileSummary,
   type WiseStatementTransaction,
 } from "@/lib/integrations/wise";
+import { applyImportCategoryRules, recordImportRuleApplications } from "@/lib/ai/import-rules";
 
 /**
  * Wise 對帳單 → 本組織帳本（transactions）的同步。
@@ -376,6 +378,10 @@ export type PlannedRow = {
   needsReview: boolean;
   fromAccountId: number | null;
   toAccountId: number | null;
+  /** Wise 上的備註原文（付款參考 paymentReference，沒有就用 Wise 的 description），寫進 bank_memo。 */
+  bankMemo: string | null;
+  /** Wise 的 referenceNumber，寫進 bank_ref（external_ref 照舊，換匯腳另有幣別後綴）。 */
+  bankRef: string;
 };
 
 type ResolvedMapping = WiseAccountMapping & { bankAccountId: number };
@@ -421,6 +427,13 @@ function accountSides(
   return isCredit
     ? { fromAccountId: null, toAccountId: bankAccountId }
     : { fromAccountId: bankAccountId, toAccountId: null };
+}
+
+/** bank_memo：付款參考（對方匯款時填的）優先，其次 Wise 的 description；兩個一樣只留一個。 */
+export function wiseBankMemo(d: WiseDetails): string | null {
+  const parts = [d.paymentReference?.trim(), d.description?.trim()].filter((v): v is string => Boolean(v));
+  const unique = [...new Set(parts)];
+  return unique.length ? unique.join(" · ") : null;
 }
 
 function merchantMeta(merchant: NonNullable<WiseDetails["merchant"]>): Record<string, unknown> {
@@ -508,6 +521,8 @@ function mapConversion(
     description: conversionDescription(tx, d, rate, fee),
     externalRef: `${tx.referenceNumber}:${currency}`,
     externalMeta: meta,
+    bankMemo: wiseBankMemo(d),
+    bankRef: tx.referenceNumber,
     ...accountSides(isCredit, m.bankAccountId),
   };
   if (counterMapping) {
@@ -563,6 +578,8 @@ export function mapWiseTransaction(
     externalRef: tx.referenceNumber,
     externalMeta: meta,
     needsReview: true,
+    bankMemo: wiseBankMemo(d),
+    bankRef: tx.referenceNumber,
     ...accountSides(isCredit, m.bankAccountId),
   };
 }
@@ -834,18 +851,27 @@ async function planAccount(
   };
 }
 
+function partyLabelOf(p: PlannedRow): string {
+  return p.type === "income" ? "customer" : "vendor";
+}
+
 function toInsertRow(
   orgId: string,
   p: PlannedRow,
-  partyIds: Map<string, number>,
-): typeof transactions.$inferInsert {
+  parties: Map<string, PartyResolution>,
+  categoryId: number | null = null,
+): LinkedInsert {
+  const party = p.partyName ? parties.get(p.partyName) : undefined;
   return {
     organizationId: orgId,
     type: p.type,
     txnDate: p.txnDate,
     description: p.description,
-    categoryId: null,
-    partyId: p.partyName ? (partyIds.get(p.partyName) ?? null) : null,
+    // 組織的 AI 分類規則對到才有值（applyImportCategoryRules）；needs_review 照樣保留。
+    categoryId,
+    partyId: party?.partyId ?? null,
+    // 名稱跟既有對象很像、沒自動新建 → 連結層把這筆標成 party_similar，等人在待連結頁選。
+    pendingParty: p.partyName ? pendingPartyOf(p.partyName, partyLabelOf(p), party) : null,
     amount: p.amount,
     currency: p.currency,
     // 與 create_transaction 相同：只有 TWD 才填 amount_twd，外幣不換算。
@@ -858,28 +884,56 @@ function toInsertRow(
     externalRef: p.externalRef,
     externalMeta: p.externalMeta,
     needsReview: p.needsReview,
+    bankMemo: p.bankMemo,
+    bankRef: p.bankRef,
   };
 }
 
-/** 寫入帳本（ON CONFLICT DO NOTHING），回傳實際寫進去的 external_ref。 */
+/**
+ * 已同步過的列（0049 之前寫的）補上 bank_memo / bank_ref：只補空的、只動這次抓回來且已存在的那幾筆，
+ * 所以重新同步一段期間就會順便回填，不另外掃整本帳。回傳補了幾筆。
+ */
+async function backfillBankFields(db: Db, orgId: string, rows: readonly PlannedRow[]): Promise<number> {
+  let filled = 0;
+  for (const p of rows) {
+    const mine = and(eq(transactions.externalSource, SOURCE), eq(transactions.externalRef, p.externalRef));
+    const ref = await updateTransactionsPlain(db, orgId, and(mine, isNull(transactions.bankRef)), {
+      bankRef: p.bankRef,
+    });
+    const memo = p.bankMemo
+      ? await updateTransactionsPlain(db, orgId, and(mine, isNull(transactions.bankMemo)), { bankMemo: p.bankMemo })
+      : [];
+    if (ref.length > 0 || memo.length > 0) filled += 1;
+  }
+  return filled;
+}
+
+/**
+ * 寫入帳本（ON CONFLICT DO NOTHING，經連結層），回傳實際寫進去的 external_ref。
+ * 對象用 hold 模式：名稱跟既有對象很像就不自動新建，交易標 party_similar 待確認。
+ */
 async function insertPlanned(db: Db, orgId: string, toCreate: PlannedRow[]): Promise<Set<string>> {
   const labelByName = new Map<string, string>();
   for (const p of toCreate) {
-    if (p.partyName && !labelByName.has(p.partyName)) {
-      labelByName.set(p.partyName, p.type === "income" ? "customer" : "vendor");
-    }
+    if (p.partyName && !labelByName.has(p.partyName)) labelByName.set(p.partyName, partyLabelOf(p));
   }
-  const partyIds = await resolveOrCreateParties(db, orgId, labelByName);
+  const parties = await resolvePartiesForWrite(db, orgId, labelByName, "hold");
+  // 待確認的收入／支出先套組織的 AI 分類規則（只填分類，needs_review 保留）。
+  const ruled = await applyImportCategoryRules(
+    orgId,
+    toCreate.map((p) => ({ type: p.type, categoryId: null, needsReview: p.needsReview, partyName: p.partyName, description: p.description })),
+  );
+  const inserted = await insertTransactions(
+    { db, orgId, source: "wise" },
+    toCreate.map((p, i) => toInsertRow(orgId, p, parties, ruled.rows[i].categoryId)),
+    { onConflictDoNothing: true, chunkSize: INSERT_CHUNK },
+  );
   const createdRefs = new Set<string>();
-  for (let i = 0; i < toCreate.length; i += INSERT_CHUNK) {
-    const chunk = toCreate.slice(i, i + INSERT_CHUNK);
-    const inserted = await db
-      .insert(transactions)
-      .values(chunk.map((p) => toInsertRow(orgId, p, partyIds)))
-      .onConflictDoNothing()
-      .returning({ ref: transactions.externalRef });
-    for (const r of inserted) if (r.ref) createdRefs.add(r.ref);
-  }
+  for (const r of inserted) if (r.row.externalRef) createdRefs.add(r.row.externalRef);
+  // 只算真的寫進去的（被去重擋下的不算套用）。
+  await recordImportRuleApplications(
+    toCreate.map((p, i) => (createdRefs.has(p.externalRef) ? ruled.ruleIds[i] : null)),
+  );
   return createdRefs;
 }
 
@@ -979,6 +1033,9 @@ export async function syncWiseTransactions(orgId: string, opts: SyncOptions): Pr
       opts.dryRun || toCreate.length === 0
         ? new Set<string>(toCreate.map((p) => p.externalRef))
         : await insertPlanned(db, orgId, toCreate);
+    if (!opts.dryRun) {
+      await backfillBankFields(db, orgId, planned.filter((p) => existing.has(p.externalRef)));
+    }
 
     tallyResults(results, planned, existing, toCreate, createdRefs, opts.dryRun);
 

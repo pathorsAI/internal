@@ -2,7 +2,6 @@ import type { Dictionary } from "./dictionary";
 
 const invoices = {
   title: { "zh-TW": "發票", en: "Invoices" },
-  description: { "zh-TW": "開給客戶與廠商開給我的發票，點列可編輯", en: "Invoices issued to clients and received from vendors — click a row to edit" },
   reconcileLink: { "zh-TW": "Simpany 對帳", en: "Simpany reconciliation" },
   direction: {
     issued: { "zh-TW": "開給客戶", en: "Issued to client" },
@@ -29,7 +28,10 @@ const invoices = {
     simpany: { "zh-TW": "Simpany", en: "Simpany" },
     status: { "zh-TW": "狀態", en: "Status" },
   },
-  rowCount: { "zh-TW": "{count} 筆", en: "{count} invoices" },
+  rowCount: { "zh-TW": "{count} 筆", en: "{count, plural, one {# invoice} other {# invoices}}" },
+  totals: {
+    label: { "zh-TW": "有效發票合計", en: "Total of valid invoices" },
+  },
   defaultTitle: { "zh-TW": "發票", en: "Invoice" },
   empty: {
     message: { "zh-TW": "尚無發票", en: "No invoices yet" },
@@ -194,12 +196,10 @@ const invoices = {
   },
   reconcile: {
     title: { "zh-TW": "Simpany 對帳", en: "Simpany reconciliation" },
-    description: { "zh-TW": "本系統該開的發票，與 Simpany 實際開的對得起來嗎", en: "Do the invoices this system expects match what Simpany actually issued?" },
     back: { "zh-TW": "回發票", en: "Back to invoices" },
-    footerNote: { "zh-TW": "Simpany 才是發票的真相來源。本系統只負責「該開什麼」與「開了沒」，兩邊不一致時以 Simpany 為準，回來這裡修正紀錄。", en: "Simpany is the source of truth for invoices. This system only tracks what should be issued and whether it was — when the two disagree, trust Simpany and correct the record here." },
     missing: {
       title: { "zh-TW": "該開未開", en: "Should be issued, isn't" },
-      count: { "zh-TW": "{count} 筆", en: "{count} items" },
+      count: { "zh-TW": "{count} 筆", en: "{count, plural, one {# item} other {# items}}" },
       columns: {
         customer: { "zh-TW": "客戶", en: "Client" },
         item: { "zh-TW": "項目", en: "Item" },
@@ -215,7 +215,7 @@ const invoices = {
     },
     pending: {
       title: { "zh-TW": "本系統已建、Simpany 待確認", en: "Created here, awaiting Simpany" },
-      count: { "zh-TW": "{count} 筆", en: "{count} invoices" },
+      count: { "zh-TW": "{count} 筆", en: "{count, plural, one {# invoice} other {# invoices}}" },
       columns: {
         date: { "zh-TW": "日期", en: "Date" },
         counterparty: { "zh-TW": "對象", en: "Counterparty" },
@@ -233,7 +233,7 @@ const invoices = {
     upload: {
       title: { "zh-TW": "Simpany 匯出檔比對", en: "Simpany export comparison" },
       chooseFile: { "zh-TW": "選擇匯出檔", en: "Choose export file" },
-      hint: { "zh-TW": "到 Simpany 的收據 / 發票列表選好日期區間後按匯出，把 .xlsx（或另存的 CSV）丟進來。檔案只在瀏覽器裡比對，不會上傳。", en: "In Simpany, go to Receipts / Invoices, pick a date range, and export. Drop the .xlsx (or a CSV export) here." },
+      hint: { "zh-TW": "Simpany 收據 / 發票列表匯出的 .xlsx 或 CSV；只在瀏覽器裡比對，不會上傳。", en: "An .xlsx or CSV exported from Simpany's Receipts / Invoices list; compared in the browser only, never uploaded." },
       readError: { "zh-TW": "檔案讀不開", en: "Couldn't read the file" },
       error: {
         empty: { "zh-TW": "檔案是空的或只有表頭", en: "The file is empty, or has only a header row." },

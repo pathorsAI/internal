@@ -3,7 +3,6 @@ import type { Dictionary } from "./dictionary";
 const transactions = {
   page: {
     title: { "zh-TW": "收支紀錄", en: "Ledger" },
-    description: { "zh-TW": "所有交易紀錄，可依帳別、分類篩選", en: "All transactions, filterable by book and category" },
   },
   columns: {
     date: { "zh-TW": "日期", en: "Date" },
@@ -77,6 +76,10 @@ const transactions = {
       all: { "zh-TW": "全部月份", en: "All months" },
       label: { "zh-TW": "{year} 年 {month} 月", en: "{month}/{year}" },
     },
+    search: {
+      label: { "zh-TW": "搜尋交易", en: "Search transactions" },
+      placeholder: { "zh-TW": "搜尋說明、銀行備註、參考號…", en: "Search description, bank memo, ref…" },
+    },
   },
   form: {
     addTransaction: { "zh-TW": "新增交易", en: "Add transaction" },
@@ -145,6 +148,10 @@ const transactions = {
     projectPlaceholder: { "zh-TW": "— 未指定 —", en: "— Unassigned —" },
     contract: { "zh-TW": "合約", en: "Contract" },
     contractHintIncome: { "zh-TW": "綁合約後可在合約頁看到已收 / 未收。", en: "Linking a contract lets you see collected / uncollected amounts on the contract page." },
+    allocationHint: {
+      "zh-TW": "一筆匯款付了好幾項（月費＋用量＋分期），或被扣了手續費？用「分配收款」拆給各個應收。",
+      en: "One payment covering several charges (fee + usage + instalment), or short by a bank fee? Split it with “Allocate payment”.",
+    },
     contractHintOther: { "zh-TW": "可綁合約來追蹤這單花了多少（成本不會從合約金額扣除）。", en: "Link a contract to track how much this line cost (the cost isn't deducted from the contract amount)." },
     description: { "zh-TW": "摘要", en: "Description" },
     descriptionPlaceholder: { "zh-TW": "選填", en: "Optional" },
@@ -183,6 +190,14 @@ const transactions = {
     attachedDocs: { "zh-TW": "已附憑證", en: "Attached documents" },
     needsNotifyAccountant: { "zh-TW": "需通知會計師", en: "Notify accountant" },
     viewFile: { "zh-TW": "檢視檔案", en: "View file" },
+    uploadedVia: { "zh-TW": "由 {name} 透過 {channel} 上傳", en: "Sent by {name} via {channel}" },
+    uploadedViaAnon: { "zh-TW": "透過 {channel} 上傳", en: "Sent via {channel}" },
+    bankMemo: { "zh-TW": "銀行備註", en: "Bank memo" },
+    bankMemoHint: {
+      "zh-TW": "銀行明細上的備註原文（對帳單、匯款單、截圖），跟上面的摘要分開。",
+      en: "The bank's own remark text from the statement, slip or screenshot — separate from the description above.",
+    },
+    bankRef: { "zh-TW": "銀行參考號", en: "Bank reference" },
   },
   combobox: {
     category: {

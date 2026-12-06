@@ -48,6 +48,28 @@ export function syncWindowStart(lastInvoiceDate: string | null, today: string): 
   return addDays(lastInvoiceDate, -RESYNC_OVERLAP_DAYS);
 }
 
+/** Azure 發票已經結清的狀態（不分大小寫）；其餘（Due、OverDue、PastDue、Pending…）都算還沒結清。 */
+const SETTLED_INVOICE_STATUS = new Set(["paid", "void", "voided", "cancelled", "canceled"]);
+
+export function isSettledInvoiceStatus(status: string | null | undefined): boolean {
+  return status != null && SETTLED_INVOICE_STATUS.has(status.trim().toLowerCase());
+}
+
+/**
+ * 發票要從哪天開始抓：一般視窗（syncWindowStart）跟「最早一張還沒結清的舊發票」取較早者。
+ * 只抓最近一段的話，舊的 OverDue 發票之後付清了也永遠不會更新狀態與 amountDue。
+ * 費用明細仍用一般視窗（往回抓很貴），只有發票清單延長。
+ */
+export function invoiceWindowStart(windowStart: string, oldestOpenInvoiceDate: string | null): string {
+  if (!oldestOpenInvoiceDate) return windowStart;
+  // Azure 的 periodStartDate 篩選不一定看發票日（實測 9/9 開的發票用 from=9/9 抓不到），
+  // 往前多留 OPEN_INVOICE_MARGIN_DAYS 天，確保那張還沒結清的發票一定在範圍內。
+  const from = addDays(oldestOpenInvoiceDate, -OPEN_INVOICE_MARGIN_DAYS);
+  return from < windowStart ? from : windowStart;
+}
+
+const OPEN_INVOICE_MARGIN_DAYS = 45;
+
 /** [from, to] 切成每段最多 maxMonths 個日曆月（第一段從 from 所在月份的 1 號開始）。 */
 export function monthChunks(from: string, to: string, maxMonths = COST_CHUNK_MONTHS): { from: string; to: string }[] {
   const out: { from: string; to: string }[] = [];
@@ -74,21 +96,37 @@ export type CostLineInput = {
   resourceExternalId: string;
   resourceName: string | null;
   service: string;
+  /** GCP SKU 說明；Azure 不給（存 ''）。 */
+  sku?: string;
+  /** GKE cluster；沒有不給。 */
+  cluster?: string;
+  /** 原價（未扣任何 credits）；Azure 不給（存 NULL，讀取時視同 grossAmount）。 */
+  listAmount?: number;
+  /** 淨額 = grossAmount + promotionCredit。 */
   amount: number;
+  /** 沒有抵用點數時的金額（Azure = amount）。 */
+  grossAmount: number;
+  /** 抵用點數（負數；Azure = 0）。 */
+  promotionCredit: number;
   currency: string;
 };
 
 /**
- * 同一個 (月, 資源, 服務) 合併成一列 —— 同一次 upsert 裡出現重複鍵，Postgres 會拒絕。
+ * 同一個 (月, 資源, 服務, SKU, cluster) 合併成一列 —— 同一次 upsert 裡出現重複鍵，Postgres 會拒絕。
  * 同鍵不同幣別的極端情況：保留第一個幣別、金額照加（Azure / GCP 一個帳號只有一種幣別）。
  */
+const round4 = (n: number) => Math.round(n * 10_000) / 10_000;
+
 export function aggregateCostLines(rows: readonly CostLineInput[]): CostLineInput[] {
   const map = new Map<string, CostLineInput>();
   for (const r of rows) {
-    const key = `${r.month}|${r.resourceExternalId}|${r.service}`;
+    const key = `${r.month}|${r.resourceExternalId}|${r.service}|${r.sku ?? ""}|${r.cluster ?? ""}`;
     const cur = map.get(key);
     if (cur) {
-      cur.amount = Math.round((cur.amount + r.amount) * 10_000) / 10_000;
+      cur.amount = round4(cur.amount + r.amount);
+      cur.grossAmount = round4(cur.grossAmount + r.grossAmount);
+      cur.promotionCredit = round4(cur.promotionCredit + r.promotionCredit);
+      if (r.listAmount !== undefined) cur.listAmount = round4((cur.listAmount ?? 0) + r.listAmount);
       cur.resourceName ??= r.resourceName;
     } else {
       map.set(key, { ...r });
